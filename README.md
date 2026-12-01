@@ -1,24 +1,31 @@
 # 御风智航 · 低空通航决策平台
 
-本仓库 `main` 分支维护新版平台 `wind-risk-platform-flight-replay`，包括前后端、航线规划、固定航线通航窗口、推荐起飞时间及原生 10 分钟 WRF 数据链路。
+平台使用 GFS 和 WRF 风场规划低空航线，评估沿途风速和水平风切变，推荐可用起飞时间，并支持飞行回放。
 
-## 代码范围
+以下为 Windows 本机直连启动方式。从**仓库根目录**分别打开三个 PowerShell 窗口。首次安装依赖或使用已配置的服务器主算网关时，见[平台使用与运维指南](wind-risk-platform-flight-replay/PLATFORM_GUIDE.md)。
 
-- [`wind-risk-platform-flight-replay/`](wind-risk-platform-flight-replay/)：新版平台源码、配置、测试和使用说明。
-- [`download_gfs_hourly_70vars_realtime.py`](download_gfs_hourly_70vars_realtime.py) 和 [`gfs_s3_fallback.py`](gfs_s3_fallback.py)：后端启动所需的共享 GFS 下载脚本与 NOAA S3 备用下载逻辑。
-- [`setup_wrf_env.sh`](setup_wrf_env.sh)：服务器 WRF/WPS 环境变量配置，供生产数据链路使用。
-- [`LICENSE`](LICENSE)：许可证。
+## 启动后端
 
-WRF 生产入口及其冻结源码位于 [`backend/server_wrf_10min/`](wind-risk-platform-flight-replay/backend/server_wrf_10min/)。气象数据、用户航线数据库、依赖环境、缓存和构建产物不纳入版本控制。
+```powershell
+$env:BACKEND_PORT = "8001"
+$env:BACKEND_RELOAD = "0"
+.\wind-risk-platform-flight-replay\backend\start_backend.bat
+```
 
-## 使用与测试
+## 启动前端
 
-安装依赖、启动前后端、配置数据源及运行测试，请参阅[新版平台使用说明](wind-risk-platform-flight-replay/README.md)。
+```powershell
+$env:BACKEND_PORT = "8001"
+.\wind-risk-platform-flight-replay\frontend\start_frontend.bat
+```
 
-后端启动入口：`wind-risk-platform-flight-replay/backend/start_backend.bat`。
-前端启动入口：`wind-risk-platform-flight-replay/frontend/start_frontend.bat`。
+浏览器打开 <http://127.0.0.1:5174/>。
 
-航点导入导出测试样例位于 `wind-risk-platform-flight-replay/backend/tests/fixtures/`。
-服务器运行 WRF 前需具备已安装的 WRF/WPS、地理数据及对应计算环境。
+## 启动临时公网访问
 
-旧版平台和独立研究脚本已从当前分支移除，可通过 Git 历史查阅。仓库根目录采用保留范围规则，避免本机其他研究文件被误提交。
+```powershell
+$tunnel = if (Test-Path .\cloudflared\cloudflared-windows-amd64.exe) { '.\cloudflared\cloudflared-windows-amd64.exe' } else { 'cloudflared' }
+& $tunnel tunnel --url http://127.0.0.1:5174 --http-host-header localhost:5174 --protocol http2 --no-autoupdate
+```
+
+打开终端打印的 `https://…trycloudflare.com` 地址。保持三个窗口运行，在隧道窗口按 `Ctrl+C` 可结束公网展示。
