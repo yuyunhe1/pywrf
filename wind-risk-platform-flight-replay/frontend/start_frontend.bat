@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0"
 if not defined FRONTEND_PORT set "FRONTEND_PORT=5174"
+if not defined BACKEND_PORT if exist "%~dp0..\..\data\platform_gateway\enabled" set "BACKEND_PORT=18080"
 if not defined BACKEND_PORT set "BACKEND_PORT=8001"
 if not defined FRONTEND_MODE set "FRONTEND_MODE=production"
 rem Use a per-version build temp directory on Windows.

@@ -24,7 +24,7 @@ def settled(manager, identity):
         sleep(.005)
 
 
-def test_finish_keeps_the_improved_route_and_does_not_cancel():
+def test_running_task_publishes_each_improvement_and_finish_keeps_the_best():
     req = request(optimize_during_display=True)
     data = dataset()
     ready, improve, improved = Event(), Event(), Event()
@@ -32,25 +32,65 @@ def test_finish_keeps_the_improved_route_and_does_not_cancel():
         value = plan(request, data)
         publish(value); ready.set()
         while not improve.is_set(): checkpoint(); sleep(.001)
-        publish({**value, 'points': [request.start, (.2,.1), request.end], 'objective_cost': 80.})
+        for point, cost in [((.2,.1), 90.), ((.2,.05), 80.)]:
+            publish({**plan(request, data, [request.start, point, request.end]), 'objective_cost': cost})
         improved.set()
         while True: checkpoint(); sleep(.001)
-    manager = RouteJobManager(workers=1, timeout_seconds=30)
+    manager = RouteJobManager(workers=1, timeout_seconds=120)
     try:
         identity = manager.submit(compute, req)['job_id']
         assert ready.wait(3)
         first_deadline = manager.jobs[identity].comparison_deadline
         assert first_deadline is not None
+        first = manager.snapshot(identity)
         improve.set(); assert improved.wait(3)
-        assert manager.jobs[identity].comparison_deadline >= first_deadline
+        assert first_deadline < manager.jobs[identity].comparison_deadline <= manager.jobs[identity].deadline
+        # Both improvements can land between polls; a late first poll still
+        # supplies the original geometry ahead of the latest full result.
+        burst = manager.snapshot(identity, 0)
+        assert burst['status'] == 'running' and burst['revision'] == first['revision'] + 2
+        assert burst['result']['objective_cost'] == 80.
+        assert [p['objective_cost'] for p in burst['display_updates']] == [100., 90.]
+        assert all(len(p['flight_profile']['analysis']['samples']) == 2 for p in burst['display_updates'])
+        assert [p['objective_cost'] for p in manager.snapshot(identity, first['revision'])['display_updates']] == [90.]
+        unchanged = manager.snapshot(identity, burst['revision'])
+        assert unchanged['result'] is None and not unchanged['display_updates']
         manager.finish_job(identity)
         state = settled(manager, identity)
         assert state['status'] == 'completed' and state['feasible']
         assert state['result']['objective_cost'] == 80.
+        assert state['revision'] > first['revision']
         assert state['result']['planning_termination'] == 'display_finished'
         assert not manager.jobs[identity].cancel.is_set()
         assert state['finish_requested']
     finally: manager.shutdown()
+
+
+@pytest.mark.parametrize('stop', ['cancel', 'timeout'])
+def test_stopping_during_animation_returns_retained_best(stop):
+    ready = Event()
+    def compute(req, publish):
+        value = plan(req, dataset())
+        publish(value)
+        publish({**value, 'points':[req.start,(.2,.1),req.end], 'objective_cost':75.})
+        ready.set()
+        while True: checkpoint(); sleep(.001)
+    manager = RouteJobManager(workers=1, timeout_seconds=30)
+    try:
+        identity = manager.submit(compute, request(optimize_during_display=True))['job_id']
+        assert ready.wait(3)
+        first = manager.snapshot(identity)
+        if stop == 'cancel':
+            manager.cancel_job(identity)
+        else:
+            manager.jobs[identity].deadline = monotonic()-1
+        state = manager.snapshot(identity)
+        assert state['status'] == ('cancelled' if stop=='cancel' else 'timed_out')
+        assert state['result']['objective_cost'] == 75.
+        assert state['result']['points'] == first['result']['points']
+        assert state['result']['points'] != first['display_updates'][0]['points']
+    finally:
+        manager.shutdown()
 
 
 def test_unnotified_display_has_a_bounded_comparison_fallback():

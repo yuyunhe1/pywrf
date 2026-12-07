@@ -1,9 +1,12 @@
 <script setup>
-import WorkspaceIcon from './components/WorkspaceIcon.vue'
+import WorkspaceNavigation from './components/WorkspaceNavigation.vue'
 import L from 'leaflet'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { analyzeRoute, deleteRoute, getDepartureWindows, getExportedRouteUrl, getExportedWaypointUrl, getGfsDownloadStatus, getWindField, getPoint, getTimes, getV3Status, listExportedRoutes, listRoutes, planRoute, saveRoute, recommendRoute, getRecommendationJob } from './api'
+import PlatformStatus from './components/PlatformStatus.vue'
+import { CHINA_BBOX, acceptMapCatalogue, analyzeRoute, deleteRoute, getDepartureWindows, getExportedRouteUrl, getExportedWaypointUrl, getGfsDownloadStatus, getWindField, getPoint, getTimes, getV3Status, listExportedRoutes, listRoutes, planRoute, saveRoute, recommendRoute, getRecommendationJob } from './api'
+import { createMapCatalogueLoader, mapSelection, waitForMapSelection } from './utils/mapSelection'
 import AnalysisPanel from './components/AnalysisPanel.vue'
+import RegionalWindOverview from './components/RegionalWindOverview.vue'
 import WorkspacePanel from './components/WorkspacePanel.vue'
 import { useWorkspaceLayout } from './utils/useWorkspaceLayout'
 import { useAdaptiveReplayDock } from './utils/useAdaptiveReplayDock'
@@ -12,20 +15,35 @@ import ControlPanel from './components/ControlPanel.vue'
 import WindMap from './components/WindMap.vue'
 import FlightReplayControls from './components/FlightReplayControls.vue'
 import CustomRouteDrawingControls from './components/CustomRouteDrawingControls.vue'
+import DepartureRangeDialog from './components/DepartureRangeDialog.vue'
 import { getFlightProfile, getReplayWind, getReplayWindFrames, getV3Snapshot } from './api'
-import { createFlightReplayController, flightPosition, fromBeijingInput, toBeijingInput, interpolateWindFrames, PARTICLE_MAP_UPDATE_INTERVAL_SECONDS, NATIVE_WRF_TIME_MODEL } from './utils/flightReplay'
+import { createFlightReplayController, flightPosition, fromBeijingInput, toBeijingInput, formatReplayTime, interpolateWindFrames, PARTICLE_MAP_UPDATE_INTERVAL_SECONDS, NATIVE_WRF_TIME_MODEL } from './utils/flightReplay'
 import { chooseWrfTime, wrfPollDelay } from './utils/wrfUpdates.js'
 import { chooseGfsTime, gfsPollDelay } from './utils/gfsUpdates.js'
 import { createDepartureWindowEvaluator } from './utils/departureWindows.js'
 import { createCustomRouteDrawingController } from './utils/customRouteDrawing.js'
 import { workflowLabel } from './utils/recommendations.js'
-import { createPlanningDemoController, createPlanningSearchPreview, createAnimatedPlanningFlight, isPlanningDemoCandidate } from './utils/planningDemo.js'
+import { createPlanningDemoController, createAnimatedPlanningFlight, isPlanningDemoCandidate } from './utils/planningDemo.js'
+import { createSearchFeedback } from './utils/searchFeedback.js'
+import { cancelRecommendationJob } from './api'
 import { qualityRetryLabel } from './utils/routeQuality.js'
-import { departureRangeBounds, recommendedRangeRequest, completeRecommendationDrawing } from './utils/departureRange.js'
+import { acceptsRangeRevision, recommendedRangeRequest, createDepartureRangePrompt } from './utils/departureRange.js'
 import { createRangeRecommendationSelection } from './utils/rangeRecommendationSelection.js'
+import { windGridBounds } from './utils/windGrid.js'
+import { containsWindPoint, wrfWindDomain, wrfBackgroundTarget } from './utils/wrfWindBackground.js'
+import { useWrfWindBackground } from './utils/useWrfWindBackground.js'
 
+defineProps({ signingOut: Boolean })
+const emit = defineEmits(['sign-out'])
 const workspace = useWorkspaceLayout()
 const { panels, compact, insets, resizing } = workspace
+const controlTab = ref('weather')
+const showWindOverview = computed(() => controlTab.value === 'weather')
+const settingsOpen = ref(false)
+const switchControlTab = tab => {
+  controlTab.value = tab
+  workspace.open('left')
+}
 const dockEl = ref()
 const dockHeight = ref(0)
 let dockObserver
@@ -33,6 +51,9 @@ const layoutStyle = computed(() => ({ '--map-left': `${insets.value.left}px`, '-
 const options = reactive({ cycles: [], forecast_hours: [], valid_times: [], levels: [], source: '' })
 const DEFAULT_LOOKAHEAD_HOURS = 3
 const selection = reactive({ source: 'gfs', cycle: '', forecastHour: DEFAULT_LOOKAHEAD_HOURS, validTime: '', level: '100m AGL' })
+const mapCatalogue = createMapCatalogueLoader(getTimes)
+const selectedMap = computed(() => mapSelection(selection, options))
+const selectedMapKey = computed(() => JSON.stringify(selectedMap.value))
 const layers = reactive({ heatmap: false, velocity: true, route: true, mutation: true })
 const thresholds = reactive({ safe: 1.5, notice: 3.3, warning: 5.4, danger: 7.9, maxHorizontalWindShear: 5.4 })
 const flightSettings = reactive({ averageGroundSpeedMps: 50 })
@@ -41,13 +62,14 @@ const fixedRouteSelection = ref(null)
 const departureWindows = ref({ active: false })
 const recommendation = shallowRef(null)
 const recommendationBaseline = shallowRef(null)
-const recommendationRange = reactive({ enabled:false, departureStartAt:'', departureEndAt:'', requiredWaypoints:[], name:'' })
+const recommendationRange = reactive({ departureStartAt:'', departureEndAt:'', requiredWaypoints:[], name:'' })
+const rangeDialogKind = ref(null)
 const planningEntry = ref('specified')
 const recommendationPreview = shallowRef(null)
 const recommendationPreviewProfile = shallowRef(null)
 const recommendationPreviewMap = shallowRef(null)
 const rangeSelection = shallowRef({selectedId:null,pendingId:null,manual:false})
-let rangeLatestResult, rangeDefaultDisplay, interruptRangeDisplay
+let rangeLatestResult
 const rangeSwitcher = createRangeRecommendationSelection({
   onState:value=>{rangeSelection.value=value},
   requestProfile:(card,signal)=>{
@@ -60,9 +82,13 @@ const rangeSwitcher = createRangeRecommendationSelection({
       dataset_id:plan.dataset_id,ephemeral:true},{...departureConfiguration(),dataset_id:plan.dataset_id,
         departure_at:at,average_ground_speed_mps:plan.average_ground_speed_mps},signal)
   },
-  onPause:()=>{interruptRangeDisplay?.();demo.dismiss();replay.pause();closeRecommendationPreview()},
+  onPause:()=>{replay.pause();closeRecommendationPreview()},
   onSelect:result=>applyRangeSelection(result),
-  onDefault:workflow=>rangeDefaultDisplay?.(workflow) || false,
+  onDefault:()=>{
+    exitFixedRoute()
+    planner.points=[];routePoints=[];analysis.value=undefined
+    planningPublished.value=false
+  },
   onError:message=>showTemporaryError(message),
 })
 const detourSegment = ref(0)
@@ -105,7 +131,7 @@ const demo = createPlanningDemoController({ requestFrame: getReplayWind, request
       wind: previous.mapWind, heatmap: previous.mapHeatmap, metadata: previous.mapWind.metadata,
     }
     planningDemo.value = state
-    if (state.active && state.points.length >= 2 && state.mapWind) onDemoVisible?.()
+    if (state.active && state.verifiedVisible && state.points.length >= 2 && state.mapWind) onDemoVisible?.()
   },
   onComplete: () => onDemoComplete?.(),
   onError: reason => { showTemporaryError(apiErrorMessage(reason)); onDemoComplete?.() },
@@ -169,6 +195,12 @@ const analysisReplay = computed(() => recommendationPreviewProfile.value
     : flightReplay.value)
 const wind = shallowRef()
 const heatmap = shallowRef()
+const wrfDomain = computed(() => selection.source === 'wrf' && (layers.heatmap || layers.velocity)
+  ? wrfWindDomain(displayWind.value) : null)
+const gfsBackground = useWrfWindBackground(computed(() => {
+  const domain = wrfDomain.value
+  return domain && wrfBackgroundTarget(displayWind.value, domain, CHINA_BBOX)
+}))
 const analysis = ref()
 const selectedRouteSampleIndex = ref(null)
 const metadata = ref()
@@ -186,7 +218,18 @@ let routeSaveDisposed = false
 const planningTask = shallowRef(null)
 const searchProgress = shallowRef(null)
 const planningPublished = ref(false)
-const planningStatus = computed(() => ({ ...planningTask.value, label: qualityRetryLabel(planningTask.value) || workflowLabel(planningTask.value?.workflow_stage) || planningStageLabel(planningTask.value, planningPublished.value), elapsed: planningTask.value?.elapsed_seconds }))
+const mapSearchFeedback = computed(() => {
+  if (!planner.planning || planningEntry.value !== 'specified' || planningTask.value?.first_visible_elapsed_seconds != null
+    || planningDemo.value.verifiedVisible || planningPublished.value) return null
+  if (planningDemo.value.active && planningDemo.value.loading) return { label:'正在载入首条可行航线的风场' }
+  return searchProgress.value
+})
+const planningStatus = computed(() => {
+  const task = planningTask.value
+  const workflow = task?.status === 'running' && workflowLabel(task.workflow_stage)
+  return { ...task, label:qualityRetryLabel(task) || searchProgress.value?.label || workflow || planningStageLabel(task,planningPublished.value),
+    elapsed:task?.elapsed_seconds }
+})
 const planner = reactive({
   name: '默认航线 A',
   algorithm: 'wa_lpa_star',
@@ -210,7 +253,6 @@ const picking = ref('')
 const savedRouteNotice = ref('')
 let savedRouteNoticeTimer
 const customDrawing = shallowRef({ active: false, name: '', points: [], saving: false, error: '' })
-const drawingPurpose = ref('fixed')
 let rangeDrawingSnapshot
 const drawing = createCustomRouteDrawingController({ save: saveRoute,
   onChange: (state) => { customDrawing.value = state },
@@ -225,7 +267,6 @@ const drawing = createCustomRouteDrawingController({ save: saveRoute,
   },
   onSavedError: (_saved, reason) => { showTemporaryError(`航线已保存，评估暂未完成：${apiErrorMessage(reason)}`) },
   onComplete: async payload => {
-    if (drawingPurpose.value !== 'departure_range') return activateRecommendationBaseline(payload)
     await runWithPlannerAutoClearSuppressed(async () => {
       recommendationRange.requiredWaypoints = payload.points.map(p => p.slice(0, 2))
       recommendationRange.name = payload.name
@@ -303,6 +344,23 @@ const areaPresets = {
   ],
 }
 const areaSelection = reactive({ province: '', region: '', project: '' })
+const mapViewport = shallowRef()
+const windOverviewArea = computed(() => {
+  const region = areaPresets.region.find(item => item.value === areaSelection.region)
+  if (region) {
+    const [[south, west], [north, east]] = region.bounds
+    return { label: region.label, bounds: [west, south, east, north] }
+  }
+  const bounds = mapViewport.value
+  const location = areaPresets.project.find(item => item.value === areaSelection.project)
+    || areaPresets.province.find(item => item.value === areaSelection.province)
+  if (bounds && location) {
+    const [west, south, east, north] = bounds
+    const [lat, lon] = location.center
+    if (west <= lon && lon <= east && south <= lat && lat <= north) return { label: `${location.label}周边视野`, bounds }
+  }
+  return { label: '当前地图视野', bounds }
+})
 
 const parseSelectionTime = (item) => {
   const raw = item?.valid_time || item?.label
@@ -311,13 +369,13 @@ const parseSelectionTime = (item) => {
   return new Date(utcText.replace(' UTC', ':00Z').replace(' ', 'T')).getTime()
 }
 
-const keepUpcomingTimes = (times) => {
+const keepUpcomingTimes = (times, allowHistoricalFallback) => {
   const now = Date.now()
   const filtered = times.filter((item) => {
     const timestamp = parseSelectionTime(item)
     return Number.isFinite(timestamp) && timestamp >= now
   })
-  return filtered.length ? filtered : times
+  return !filtered.length && allowHistoricalFallback ? times : filtered
 }
 
 const pickDefaultTime = (times) => {
@@ -330,9 +388,11 @@ const pickDefaultTime = (times) => {
   }) || times[0]
 }
 
+let errorTimer
 const showTemporaryError = (message) => {
+  clearTimeout(errorTimer)
   error.value = message
-  setTimeout(() => { error.value = '' }, 3000)
+  errorTimer = setTimeout(() => { if (error.value === message) error.value = '' }, 3000)
 }
 
 const apiErrorMessage = (reason) => {
@@ -400,7 +460,7 @@ const stopGfsPolling = () => {
 const scheduleGfsPolling = (download) => {
   stopGfsPolling()
   if (selection.source !== 'gfs') return
-  gfsPollTimer = setTimeout(() => applyTimes({ background: true }), gfsPollDelay(download))
+  gfsPollTimer = setTimeout(() => applyTimes({ background: true }), Math.min(gfsPollDelay(download), 3600000 - Date.now() % 3600000 + 50))
 }
 
 const loadWindField = async ({ snapshot = true, revisionRetry = false } = {}) => {
@@ -424,7 +484,7 @@ const loadWindField = async ({ snapshot = true, revisionRetry = false } = {}) =>
     loading.value = true
     try {
       const [frame, result] = await Promise.all([getReplayWind(profile.dataset_id, at, signal),
-        getV3Snapshot(route, { ...departureConfiguration(), departure_at: at, dataset_id: profile.dataset_id })])
+        getV3Snapshot(route, { ...departureConfiguration(), departure_at: at, dataset_id: profile.dataset_id }, signal)])
       if (currentSnapshot !== snapshotGeneration || route !== fixedRouteSelection.value || profile !== flightReplay.value.result || text !== selection.validTime) return
       const fields = interpolateWindFrames(frame, frame, at)
       if (!fields) throw new Error('V3 海拔风场未就绪')
@@ -434,7 +494,7 @@ const loadWindField = async ({ snapshot = true, revisionRetry = false } = {}) =>
       snapshotRenderKey.value = `snapshot:${currentSnapshot}:${profile.dataset_id}:${at}`
       analysis.value = result.analysis
     } catch (reason) {
-      if (currentSnapshot !== snapshotGeneration || route !== fixedRouteSelection.value || profile !== flightReplay.value.result) return
+      if (signal.aborted || currentSnapshot !== snapshotGeneration || route !== fixedRouteSelection.value || profile !== flightReplay.value.result || text !== selection.validTime) return
       wind.value = undefined
       heatmap.value = undefined
       analysis.value = undefined
@@ -444,25 +504,25 @@ const loadWindField = async ({ snapshot = true, revisionRetry = false } = {}) =>
     } finally { if (currentSnapshot === snapshotGeneration) loading.value = false }
     return
   }
-  if (!selection.source || !selection.level || !selection.validTime) return
+  const selected = selectedMap.value
+  if (!selected) { loading.value = false; return }
   loading.value = true
   error.value = ''
-  const selected = { ...selection }
+  const key = selectedMapKey.value
   const matchesSelection = () => currentSnapshot === snapshotGeneration && !signal.aborted
-    && JSON.stringify(selected) === JSON.stringify({ ...selection })
+    && key === selectedMapKey.value
   try {
+    if (snapshot && !await waitForMapSelection(signal,120)) return
     const { wind: windData, heatmap: heatData } = await getWindField(selected, undefined, { signal })
     if (!matchesSelection()) return
     wind.value = windData
     heatmap.value = heatData
     metadata.value = windData.metadata
     snapshotRenderKey.value = `snapshot:${currentSnapshot}:${windData.metadata.frame_id}`
-    if (routePoints.length) await runRouteAnalysis(routePoints, { preserveFixedRoute: true })
   } catch (reason) {
     if (!matchesSelection()) return
     if (!revisionRetry && reason.response?.status === 409 && String(reason.response?.data?.detail).includes('版本')) {
-      await applyTimes({ autoLoad: false, background: true })
-      if (currentSnapshot === snapshotGeneration && selected.source === selection.source) return loadWindField({ snapshot: false, revisionRetry: true })
+      await applyTimes({ background:true, retryTarget:selected })
       return
     }
     wind.value = undefined; heatmap.value = undefined; metadata.value = undefined
@@ -470,8 +530,19 @@ const loadWindField = async ({ snapshot = true, revisionRetry = false } = {}) =>
     snapshotRenderKey.value = ''
     if (apiDownloadStatus(reason)?.running) startDownloadPolling()
     showTemporaryError(apiErrorMessage(reason))
+    return
   } finally {
     if (currentSnapshot === snapshotGeneration) loading.value = false
+  }
+  if (routePoints.length && matchesSelection()) {
+    const points = routePoints
+    try { await runRouteAnalysis(points, { preserveFixedRoute:true, signal }) }
+    catch (reason) {
+      if (matchesSelection() && routePoints === points) {
+        analysis.value = undefined
+        showTemporaryError('当前风场已加载，航线分析失败：' + apiErrorMessage(reason))
+      }
+    }
   }
 }
 
@@ -489,34 +560,29 @@ const loadedWindMatchesSelection = () => {
     return loaded.dataset_id === profile?.dataset_id && loaded.level === profile?.level
       && Date.parse(loaded.valid_time) === expected
   }
-  if (loaded.level !== selection.level) return false
-  if (selection.validTime) return loaded.valid_time_bj === selection.validTime || loaded.valid_time === selection.validTime
-  return loaded.cycle === selection.cycle && Number(loaded.forecast_hour) === Number(selection.forecastHour)
+  const selected = selectedMap.value
+  return Boolean(selected && loaded.source_type === selected.source && loaded.level === selected.level
+    && loaded.cycle === selected.cycle && loaded.forecast_revision === selected.mapRevision
+    && (loaded.forecast_minutes ?? Math.round(loaded.forecast_hour*60)) === selected.forecastMinutes)
 }
 
-const pointFromLoadedWind = (lon, lat) => {
-  if (!loadedWindMatchesSelection()) return null
-  const [uSource, vSource] = displayWind.value?.velocity || []
+const windOverviewState = computed(() => {
+  if (windLoading.value || flightMode.value && flightReplay.value.mapLoading) return 'loading'
+  if (flightMode.value || recommendationPreviewMap.value) return 'ready'
+  if (!selectedMap.value && !fixedRouteSelection.value?.v3) return 'select'
+  if (displayWind.value && !loadedWindMatchesSelection()) return 'reload'
+  return 'ready'
+})
+
+const pointFromWindGrid = (windData, lon, lat) => {
+  const [uSource, vSource] = windData?.velocity || []
   const header = uSource?.header
-  if (!header || !Array.isArray(uSource.data) || !Array.isArray(vSource?.data)) return null
+  const bbox = windGridBounds(header)
+  if (!bbox || !containsWindPoint(bbox, lon, lat) || !Array.isArray(uSource.data) || !Array.isArray(vSource?.data)) return null
 
   const { nx, ny, lo1, la1, dx, dy } = header
-  if (![nx, ny, lo1, la1, dx, dy].every(Number.isFinite) || nx < 1 || ny < 1 || dx <= 0 || dy <= 0) return null
-
-  const nearest = (value, first, step, count) => {
-    let index = 0, best = Infinity
-    for (let i = 0; i < count; i += 1) {
-      const distance = Math.abs(first + i * step - value)
-      if (distance < best) { index = i; best = distance }
-    }
-    return index
-  }
-  const bbox = displayWind.value?.metadata?.bbox
-  if (bbox && (lon < bbox[0] || lon > bbox[2] || lat < bbox[1] || lat > bbox[3])) return null
-  const col = nearest(lon, lo1, dx, nx)
-  const row = nearest(lat, la1, -dy, ny)
-  if (col < 0 || col >= nx || row < 0 || row >= ny) return null
-
+  const col = Math.max(0, Math.min(nx - 1, Math.round((lon - lo1) / dx)))
+  const row = Math.max(0, Math.min(ny - 1, Math.round((la1 - lat) / dy)))
   const index = row * nx + col
   const u = uSource.data[index]
   const v = vSource.data[index]
@@ -531,17 +597,18 @@ const pointFromLoadedWind = (lon, lat) => {
     wind_speed: Math.hypot(u, v),
     wind_direction_to: directionTo,
     wind_direction_from: normalizeDirection(directionTo + 180),
-    level: displayMetadata.value?.level || selection.level,
-    valid_time: displayMetadata.value?.valid_time,
+    level: windData.metadata?.level || selection.level,
+    valid_time: windData.metadata?.valid_time,
     unit: 'm/s',
     source: 'loaded-grid',
   }
 }
 
 const showPointPopup = (point, lon, lat, map) => {
+  const source = point.source === 'gfs-background' ? `<br><small>GFS 周边风场 · ${formatReplayTime(point.valid_time)} 北京时间</small>` : ''
   L.popup()
     .setLatLng([lat, lon])
-    .setContent(`<strong>${point.wind_speed.toFixed(2)} m/s</strong><br>气象风向：${point.wind_direction_from.toFixed(0)}°<br>U：${point.u.toFixed(2)} m/s<br>V：${point.v.toFixed(2)} m/s<br><small>最近格点 ${point.lon.toFixed(2)}, ${point.lat.toFixed(2)}</small>`)
+    .setContent(`<strong>${point.wind_speed.toFixed(2)} m/s</strong><br>气象风向：${point.wind_direction_from.toFixed(0)}°<br>U：${point.u.toFixed(2)} m/s<br>V：${point.v.toFixed(2)} m/s<br><small>最近格点 ${point.lon.toFixed(2)}, ${point.lat.toFixed(2)}</small>${source}`)
     .openOn(map)
 }
 
@@ -557,7 +624,9 @@ const currentWindShearSettings = () => ({
 const departureConfiguration = () => ({
   ...(fixedRouteSelection.value?.v3 || (!fixedRouteSelection.value && planner.algorithm === 'wrf_v3')
     ? { time_model: 'constant_airspeed', airspeed_mps: 10 }
-    : { average_ground_speed_mps: flightSettings.averageGroundSpeedMps, source: fixedRouteSelection.value?.source || selection.source }),
+    : { average_ground_speed_mps: flightSettings.averageGroundSpeedMps, source: fixedRouteSelection.value?.source || selection.source,
+      ...(selectedMap.value && (!fixedRouteSelection.value?.source || fixedRouteSelection.value.source === selectedMap.value.source)
+        ? { cycle:selectedMap.value.cycle, map_revision:selectedMap.value.mapRevision } : {}) }),
   thresholds: { ...thresholds },
   wind_shear: currentWindShearSettings(),
 })
@@ -618,7 +687,7 @@ const exitFixedRoute = () => {
   replay.setContext(null)
 }
 
-const runRouteAnalysis = async (points, { preserveFixedRoute = false } = {}) => {
+const runRouteAnalysis = async (points, { preserveFixedRoute = false, signal } = {}) => {
   if (customDrawing.value.active) return
   if (!preserveFixedRoute) {
     temporalPlanningEnabled.value = false
@@ -630,13 +699,21 @@ const runRouteAnalysis = async (points, { preserveFixedRoute = false } = {}) => 
   selectedRouteSampleIndex.value = null
   routePoints = points
   if (!preserveFixedRoute) activeRouteId.value = ''
-  const selected = { ...selection }
-  const result = await analyzeRoute(selected, points, thresholds, currentWindShearSettings())
-  if (routePoints === points && JSON.stringify(selected) === JSON.stringify({ ...selection })) analysis.value = result
+  const selected = selectedMap.value, key = selectedMapKey.value
+  if (!selected) return
+  const result = await analyzeRoute(selected, points, thresholds, currentWindShearSettings(), signal)
+  if (!signal?.aborted && routePoints === points && key === selectedMapKey.value) analysis.value = result
 }
 
 const queryPoint = async ({ lon, lat, map }) => {
-  const localPoint = pointFromLoadedWind(lon, lat)
+  pointRequestController?.abort()
+  if (wrfDomain.value && !containsWindPoint(wrfDomain.value, lon, lat)) {
+    const point = pointFromWindGrid(gfsBackground.value?.fields?.wind, lon, lat)
+    if (point) showPointPopup({ ...point, source: 'gfs-background' }, lon, lat, map)
+    else L.popup().setLatLng([lat, lon]).setContent('该位置暂无周边风场数据。').openOn(map)
+    return
+  }
+  const localPoint = loadedWindMatchesSelection() ? pointFromWindGrid(displayWind.value, lon, lat) : null
   if (localPoint) {
     showPointPopup(localPoint, lon, lat, map)
     return
@@ -646,15 +723,15 @@ const queryPoint = async ({ lon, lat, map }) => {
     return
   }
 
-  pointRequestController?.abort()
+  const selected = selectedMap.value, key = selectedMapKey.value
+  if (!selected) return
   pointRequestController = new AbortController()
+  const { signal } = pointRequestController
   try {
-    const point = await getPoint(selection, lon, lat, { signal: pointRequestController.signal })
-    showPointPopup(point, lon, lat, map)
+    const point = await getPoint(selected, lon, lat, { signal })
+    if (!signal.aborted && key === selectedMapKey.value && !flightMode.value) showPointPopup(point, lon, lat, map)
   } catch (reason) {
-    if (reason.code === 'ERR_CANCELED' || reason.name === 'CanceledError') return
-    error.value = reason.response?.data?.detail || reason.message
-    setTimeout(() => { error.value = '' }, 3000)
+    if (!signal.aborted && key === selectedMapKey.value && !flightMode.value) showTemporaryError(apiErrorMessage(reason))
   }
 }
 
@@ -677,6 +754,11 @@ const cancelPlanning = () => {
   recommending.value = false
 }
 
+const signOut = () => {
+  cancelPlanning()
+  emit('sign-out')
+}
+
 const closeRecommendationPreview = () => {
   previewGeneration += 1
   recommendationPreview.value = null
@@ -695,7 +777,7 @@ const receiveRecommendation = value => {
 }
 const clearRecommendations = ({ baseline = false } = {}) => {
   rangeSwitcher.reset()
-  rangeLatestResult=undefined;rangeDefaultDisplay=undefined;interruptRangeDisplay=undefined
+  rangeLatestResult=undefined
   recommendationController?.abort()
   recommendationController = undefined
   recommendationGeneration += 1
@@ -713,8 +795,14 @@ const stopRecommendation = () => {
   recommending.value = false
 }
 
-const stopPlanning = () => {
-  retainPlanningResult?.()
+const stopPlanning = async () => {
+  if (planningTask.value?.stopping) return
+  const generation = routePlanGeneration
+  if (retainPlanningResult) {
+    planningTask.value = { ...planningTask.value, stopping:true }
+    await retainPlanningResult()
+  }
+  if (generation !== routePlanGeneration) return
   const previous = planningTask.value
   cancelPlanning()
   planningTask.value = { ...previous, status: 'cancelled' }
@@ -752,13 +840,9 @@ const clearRoute = () => {
 
 const beginCustomDrawing = () => {
   if (customDrawing.value.saving) return
-  const rangeMode = recommendationRange.enabled
-  if (rangeMode) {
-    try { departureRangeBounds(recommendationRange) } catch (reason) { showTemporaryError(reason.message); return }
-  }
-  const points = rangeMode ? recommendationRange.requiredWaypoints.map(p => p.slice()) : []
-  const name = rangeMode ? recommendationRange.name : ''
-  rangeDrawingSnapshot = rangeMode ? { name:planner.name, startText:planner.startText, endText:planner.endText } : undefined
+  const points = recommendationRange.requiredWaypoints.map(p => p.slice())
+  const name = recommendationRange.name
+  rangeDrawingSnapshot = { name:planner.name, startText:planner.startText, endText:planner.endText }
   savedRouteNotice.value = ''
   clearTimeout(savedRouteNoticeTimer)
   pointRequestController?.abort()
@@ -766,20 +850,24 @@ const beginCustomDrawing = () => {
   mapRef.value?.closePopup?.()
   layers.route = true
   drawing.begin()
-  drawingPurpose.value = rangeMode ? 'departure_range' : 'fixed'
   if (name) drawing.rename(name)
   for (const point of points) drawing.add(point)
   workspace.showMap()
 }
 
-const completeCustomDrawing = () => completeRecommendationDrawing({
-  complete:() => drawing.complete({ ...selection }), isDrawing:() => customDrawing.value.active,
-  purpose:drawingPurpose.value, recommend:runRangeRecommendation,
+const rangePrompt = createDepartureRangePrompt({
+  onChange: kind => { rangeDialogKind.value = kind },
+  complete: () => drawing.complete({ ...selection }),
+  recommend: settings => {
+    Object.assign(recommendationRange, settings)
+    return runRangeRecommendation()
+  },
 })
 
 const cancelCustomDrawing = async () => {
+  rangePrompt.cancel()
   drawing.cancel()
-  if (drawingPurpose.value === 'departure_range' && rangeDrawingSnapshot) {
+  if (rangeDrawingSnapshot) {
     const previous = rangeDrawingSnapshot
     rangeDrawingSnapshot = undefined
     await runWithPlannerAutoClearSuppressed(async () => Object.assign(planner, previous))
@@ -808,7 +896,7 @@ const activateRecommendationBaseline = async payload => {
   await runWithPlannerAutoClearSuppressed(async () => {
     await applyRouteToPlanner(payload.name, payload.points, { analyze: false })
     const context = { ...payload, route_id: `drawn-${version}`, planning_key: version, ephemeral: true,
-      weather_selection: { cycle: selection.cycle, valid_time: selection.validTime }, fromDrawing: true }
+      weather_selection: { cycle:selectedMap.value?.cycle, map_revision:selectedMap.value?.mapRevision }, fromDrawing: true }
     fixedRouteSelection.value = context
     departureEvaluator.select(context, departureConfiguration())
   })
@@ -820,7 +908,7 @@ const activateRecommendationBaseline = async payload => {
 }
 
 const runRangeRecommendation = async () => {
-  if (customDrawing.value.active) return
+  if (customDrawing.value.active || rangeDialogKind.value) return
   let request
   try { request = recommendedRangeRequest(recommendationRange) }
   catch (reason) { showTemporaryError(reason.message); return }
@@ -834,7 +922,7 @@ const runRangeRecommendation = async () => {
 
 const runDetourRecommendation = async () => {
   const baseline = recommendationBaseline.value
-  if (recommendationRange.enabled || !baseline || customDrawing.value.active) return
+  if (!baseline || customDrawing.value.active) return
   stopRecommendation()
   clearRecommendations()
   const generation = recommendationGeneration
@@ -845,8 +933,11 @@ const runDetourRecommendation = async () => {
   recommending.value = true
   workspace.revealDecision()
   try {
+    const selected = selectedMap.value
+    if (!selected) throw Error('请先选择当前数据源的有效风场时刻与高度。')
     await recommendRoute({ mode: 'fixed_route', points: baseline.points,
-      source: selection.source, level: selection.level, cycle: selection.cycle, valid_time: selection.validTime,
+      source:selected.source, level:selected.level, cycle:selected.cycle, forecast_minutes:selected.forecastMinutes,
+      map_revision:selected.mapRevision,
       thresholds: { ...thresholds }, wind_shear: currentWindShearSettings(),
       average_ground_speed_mps: flightSettings.averageGroundSpeedMps,
       planner_type: planner.algorithm === 'wrf_v3' ? 'wa_lpa_star' : planner.algorithm,
@@ -1007,14 +1098,16 @@ const applyRouteToPlanner = async (name, points, { persist = false, routeId = ''
   planner.missionItems = Array.isArray(missionItems) ? missionItems.map((item) => ({ ...item })) : []
   routePoints = normalizedPoints
   activeRouteId.value = routeId || ''
-  if (analyze) {
+  if (analyze && selectedMap.value) {
+    const selected = selectedMap.value, key = selectedMapKey.value
     try {
-      const selected = { ...selection }
       const result = await analyzeRoute(selected, normalizedPoints, thresholds, currentWindShearSettings())
-      if (routePoints === normalizedPoints && JSON.stringify(selected) === JSON.stringify({ ...selection })) analysis.value = result
+      if (routePoints === normalizedPoints && key === selectedMapKey.value) analysis.value = result
     } catch (reason) {
-      console.warn('导入航线分析失败:', reason)
-      if (routePoints === normalizedPoints) analysis.value = undefined
+      if (routePoints === normalizedPoints && key === selectedMapKey.value) {
+        console.warn('导入航线分析失败:', reason)
+        analysis.value = undefined
+      }
     }
   }
   if (persist) {
@@ -1068,7 +1161,7 @@ const loadFixedRoute = async (savedRoute) => {
       if (planner.algorithm === 'wrf_v3') planner.algorithm = 'wa_lpa_star'
       if (savedRoute.v3) planner.altitudeMslM = savedRoute.v3.altitude_msl_m
       fixedRouteSelection.value = savedRoute
-      departureEvaluator.select(savedRoute, departureConfiguration())
+      if (savedRoute.v3) departureEvaluator.select(savedRoute, departureConfiguration())
       await applyRouteToPlanner(savedRoute.name, savedRoute.points, {
         routeId: savedRoute.route_id, missionItems: savedRoute.mission_items, analyze: false,
       })
@@ -1080,6 +1173,13 @@ const loadFixedRoute = async (savedRoute) => {
   if (!savedRoute.v3) recommendationBaseline.value = { ...savedRoute, baseline_version: newBaselineVersion() }
   await applyTimes({ autoLoad: false, preferredLevel: savedRoute.v3 ? selection.level : savedRoute.level })
   if (!isCurrent()) return
+  if (!savedRoute.v3) {
+    if (!selectedMap.value) {
+      showTemporaryError('所选数据源暂无可评估的风场时刻。')
+      return
+    }
+    departureEvaluator.select(savedRoute, departureConfiguration())
+  }
   await loadWindField({ snapshot: false })
   if (isCurrent()) replay.setMode('flight')
   if (isCurrent()) planner.planningMessage = '固定航线已加载'
@@ -1113,24 +1213,30 @@ const runPlan = async (savedRoute, { departureRange } = {}) => {
   const planningStartedAt = performance.now()
   onDemoVisible = () => {
     if (!isCurrent() || planningTask.value?.first_visible_elapsed_seconds != null) return
-    planningTask.value = { ...planningTask.value, first_visible_elapsed_seconds: (performance.now() - planningStartedAt) / 1000 }
+    const end = performance.now()
+    planningTask.value = { ...planningTask.value, first_visible_elapsed_seconds: (end - planningStartedAt) / 1000 }
+    performance.clearMeasures('route-first-verified-visible')
+    performance.measure('route-first-verified-visible', { start: planningStartedAt, end })
   }
   const sentConfiguration = departureConfiguration()
   let candidateRevision = 0
-  let displayedSignature
+  let displayedSignature, latestRangeWorkflow
   const focusRoute = points => mapRef.value?.focusArea({ bounds: [
     [Math.min(...points.map(p => p[1])), Math.min(...points.map(p => p[0]))],
     [Math.max(...points.map(p => p[1])), Math.max(...points.map(p => p[0]))],
   ], maxZoom: 14, route: true })
-  let previewSearch = () => {}, firstVerifiedFocused = false
+  let firstVerifiedFocused = false, stopping = false, revealedScheme = false
+  const updateFeedback = createSearchFeedback(value => { searchProgress.value = value })
+  const rememberRangeResult = result => {
+    if (isCurrent() && acceptsRangeRevision(rangeLatestResult, result)) rangeLatestResult = result
+  }
+  const showRangeResults = () => {
+    if (!isCurrent() || !latestRangeWorkflow) return
+    receiveRecommendation(latestRangeWorkflow)
+    return rangeSwitcher.selectDefault()
+  }
   const displayResult = (result) => {
-    if (!isCurrent() || rangeMode && rangeSwitcher.pinned) return
-    if (rangeMode && result.mode === 'departure_range') {
-      departureEvaluator.clear()
-      const windows = result.departure_windows
-      departureWindows.value = { active:true, loading:false, result:windows,
-        message:windows ? '' : '推荐起飞时刻已通过全程验收，低风连续窗口正在确认' }
-    }
+    if (!isCurrent()) return
     if (result.time_aware && (result.reference_route || !result.points?.length || result.analysis?.navigation_allowed !== true)) {
       planner.points = []
       routePoints = []
@@ -1165,18 +1271,14 @@ const runPlan = async (savedRoute, { departureRange } = {}) => {
       if (result.v3) {
         departureWindows.value = { active: true, route: context, loading: true, result: null,
           message: '路线优化中；结束后计算固定航线的未来窗口' }
-      } else if (rangeMode) {
-        if (result.departure_windows) departureWindows.value = { active:true, route:context, loading:false,
-          result:{...result.departure_windows, route_id:context.route_id} }
       } else departureEvaluator.select(context, sentConfiguration)
       if (firstCandidate) {
         workspace.revealDecision()
-        focusRoute(result.points)
+        if (!firstVerifiedFocused) focusRoute(result.points)
       }
     }
   }
-  const animation = createAnimatedPlanningFlight({ isCurrent,
-    compareDepartureRange:rangeMode,
+  const animation = rangeMode ? null : createAnimatedPlanningFlight({ isCurrent,
     show: (result, options) => {
       replay.pause()
       if (!firstVerifiedFocused) { firstVerifiedFocused = true; focusRoute(result.points) }
@@ -1185,47 +1287,43 @@ const runPlan = async (savedRoute, { departureRange } = {}) => {
     stopPreview: () => demo.dismiss(), publish: displayResult,
     onFinishError: () => { if (isCurrent()) planner.planningMessage = '结束通知暂未确认，正在等待后台保留最佳航线' },
     play: () => {
-      if(rangeMode && rangeSwitcher.pinned) return
       // The verified initial profile is adopted synchronously. A cold map
       // request or the independent window job must not delay flight playback.
       void syncReplayContext()
       void replay.play()
     },
   })
-  onDemoComplete = () => animation.drawn()
-  retainPlanningResult = () => animation.cancel({ retain: true })
-  const abortAnimation = () => animation.cancel()
-  controller.signal.addEventListener('abort', abortAnimation, { once: true })
-  let rangeInterrupted=false
-  if(rangeMode) {
-    interruptRangeDisplay=()=>{rangeInterrupted=true;animation.cancel()}
-    rangeDefaultDisplay=workflow=>{
-      if(!isCurrent()) return false
-      const first=workflow?.recommendations?.[0],latest=rangeLatestResult
-      if(!first) {exitFixedRoute();planner.points=[];routePoints=[];analysis.value=undefined;return true}
-      if(latest && latest.dataset_id===first.plan.dataset_id
-        && Date.parse(latest.departure_at)===Date.parse(first.recommended_departure_at || first.first_departure_at)
-        && latest.max_contact_wind_speed_mps<=workflow.peak_wind_limit_mps
-        && JSON.stringify(latest.points)===JSON.stringify(first.plan.points)) {
-        displayedSignature=undefined
-        displayResult({...latest,departure_windows:first.windows?.low_wind_certified ? first.windows : null})
-        void syncReplayContext();return true
-      }
-      exitFixedRoute();planner.points=[];routePoints=[];analysis.value=undefined
-      return false
+  if (animation) onDemoComplete = () => { if (!stopping) animation.drawn() }
+  retainPlanningResult = async () => {
+    stopping = true
+    let state
+    if (recommendationJobId && planner.algorithm !== 'wrf_v3') {
+      try {
+        state = await cancelRecommendationJob(recommendationJobId)
+      } catch { /* Retain the last verified local copy if the cancel reply is lost. */ }
+    }
+    if (!isCurrent()) return
+    if (rangeMode) {
+      if (state?.workflow) latestRangeWorkflow = state.workflow
+      rememberRangeResult(state?.result)
+      await showRangeResults()
+    } else {
+      animation.cancel({ retain:true, result:state?.result })
     }
   }
-  const receiveResult = result => {
-    if(rangeMode) {rangeLatestResult=result;if(rangeSwitcher.pinned) return}
-    if(rangeMode && rangeInterrupted) displayResult(result)
-    else if (isPlanningDemoCandidate(result)) animation.receive(result)
+  const abortAnimation = () => animation?.cancel()
+  if (animation) controller.signal.addEventListener('abort', abortAnimation, { once: true })
+  const receiveResult = (result, state) => {
+    if (stopping || !isCurrent()) return
+    if (isPlanningDemoCandidate(result)) animation.receive(result, state?.display_updates)
     else displayResult(result)
   }
   try {
     planner.planning = true
-    planningTask.value = { status: 'queued', elapsed_seconds: 0 }
+    planningTask.value = { status: 'submitting' }
+    if (!rangeMode && planner.algorithm !== 'wrf_v3') updateFeedback(planningTask.value)
     workspace.showMap()
-    planner.planningMessage = '正在寻找首条可行航线…'
+    planner.planningMessage = rangeMode ? '正在比较所选时间段内的起飞方案…' : '正在寻找首条可行航线…'
     activeRouteId.value = ''
     planner.missionItems = []
     planner.points = []
@@ -1238,13 +1336,10 @@ const runPlan = async (savedRoute, { departureRange } = {}) => {
     const departureAt = !rangeMode && planner.departureMode === 'scheduled' ? fromBeijingInput(planner.departureAt) : null
     if (!rangeMode && planner.departureMode === 'scheduled' && !departureAt) throw new Error('请选择有效的未来起飞时间。')
     if (departureAt && Date.parse(departureAt) < Math.floor(Date.now()/60000)*60000) throw new Error('指定起飞时间已过，请选择未来时刻或现在起飞。')
-    previewSearch = createPlanningSearchPreview({ isCurrent,
-      isPublished: () => planningPublished.value || animation.hasCandidate,
-      start: parsePoint(planner.startText), source: selection.source, level: selection.level,
-      show: (result, options) => { replay.pause(); return demo.show(result, options) },
-    })
+    const selected = selectedMap.value
+    if (!selected) throw Error('请先选择当前数据源的有效风场时刻与高度。')
     const result = await planRoute(
-      selection,
+      selected,
       parsePoint(planner.startText),
       parsePoint(planner.endText),
       thresholds,
@@ -1256,28 +1351,37 @@ const runPlan = async (savedRoute, { departureRange } = {}) => {
         useRecommendations: planner.algorithm !== 'wrf_v3',
         forceReplan:Boolean(savedRoute?.forceReplan),
         onCreated: id => { if (isCurrent()) recommendationJobId = id },
-        onFinishReady: finish => { if (isCurrent() && !rangeMode) animation.registerFinish(finish) },
+        onFinishReady: finish => { if (isCurrent()) animation?.registerFinish(finish) },
         departureRange,
-        onWorkflow: value => { if (isCurrent()) {
-          receiveRecommendation(value); workspace.revealDecision()
-          if (rangeMode && value.stage === 'forecast_changed') {
-            animation.cancel(); temporalPlanningEnabled.value=false; cancelPlanning(); exitFixedRoute()
+        onWorkflow: value => { if (isCurrent() && !stopping) {
+          if (!revealedScheme && (rangeMode || value.recommendations?.length)) {
+            revealedScheme = true
+            workspace.revealDecision()
+          }
+          if (value.stage === 'forecast_changed') {
+            receiveRecommendation(value)
+            animation?.cancel(); temporalPlanningEnabled.value=false; cancelPlanning(); exitFixedRoute()
             planner.points=[]; routePoints=[]; analysis.value=undefined
-            planner.planningMessage='预报已更新，请重新计算限定时间段内的推荐'
+            planner.planningMessage='预报已更新，请重新规划'
             return
           }
-          if (rangeMode && value.recommended_departure_expired && !rangeSwitcher.pinned) {
-            animation.invalidate(); exitFixedRoute(); planner.points=[]; routePoints=[]; analysis.value=undefined
-            planner.planningMessage='之前的推荐起飞时刻已过，继续比较时间段内的其他时刻'
-          }
+          if (rangeMode) {
+            latestRangeWorkflow = value
+            if (value.recommended_departure_expired) rangeLatestResult = undefined
+            receiveRecommendation({ ...value, recommendations: [] })
+          } else receiveRecommendation(value)
         } },
         v3: { altitudeMslM: planner.altitudeMslM, startHeadingDeg: planner.startHeadingDeg, endHeadingDeg: planner.endHeadingDeg, constrainHeadings: planner.constrainHeadings },
         flight: { average_ground_speed_mps: sentConfiguration.average_ground_speed_mps, departure_at: departureAt },
         signal: controller.signal,
-        onProgress: receiveResult,
-        onCandidate: receiveResult,
-        onSearchProgress: rangeMode ? undefined : previewSearch,
-        onStatus: (state) => { if (isCurrent()) { planner.planningMessage = state.message; planningTask.value = { ...planningTask.value,
+        onProgress: rangeMode ? undefined : receiveResult,
+        onCandidate: rangeMode ? rememberRangeResult : receiveResult,
+        onStatus: (state) => { if (isCurrent() && !stopping) {
+          if (!rangeMode && planner.algorithm !== 'wrf_v3') {
+            if (['completed','failed','timed_out','cancelled','cached'].includes(state.status)) searchProgress.value=null
+            else updateFeedback(state)
+          }
+          planner.planningMessage = state.message; planningTask.value = { ...planningTask.value,
           status: state.status, feasible: state.feasible, elapsed_seconds: state.elapsed_seconds,
           preparation_seconds: state.preparation_seconds, queue_wait_seconds: state.queue_wait_seconds,
           first_feasible_elapsed_seconds: state.first_feasible_elapsed_seconds, workflow_stage: state.workflow?.stage,
@@ -1285,23 +1389,33 @@ const runPlan = async (savedRoute, { departureRange } = {}) => {
           cache_hit:state.cache_hit } } },
       },
     )
-    if (!result.recommendation_only) receiveResult(result)
-    if (planner.algorithm !== 'wrf_v3') await animation.terminal(result.recommendation_only ? undefined : result)
+    if (stopping || !isCurrent()) return
+    if (rangeMode) {
+      rememberRangeResult(result)
+      await showRangeResults()
+    } else {
+      if (!result.recommendation_only) receiveResult(result)
+      if (planner.algorithm !== 'wrf_v3') await animation.terminal(result.recommendation_only ? undefined : result)
+    }
     if (isCurrent() && result.v3 && fixedRouteSelection.value) departureEvaluator.select(fixedRouteSelection.value, sentConfiguration)
     if (isCurrent()) {
-      planner.planningMessage = result.planning_message || '跨时刻航线规划完成'
-      planningTask.value = { ...planningTask.value, status: result.planning_status || 'completed',cache_hit:Boolean(result.cache_hit) }
+      planner.planningMessage = result.planning_message || (rangeMode ? '起飞方案比较完成' : '跨时刻航线规划完成')
+      planningTask.value = { ...planningTask.value, status: result.planning_status || 'completed',message:planner.planningMessage,cache_hit:Boolean(result.cache_hit) }
+      if (!fixedRouteSelection.value && !revealedScheme) workspace.revealDecision()
     }
   } catch (reason) {
-    animation.cancel({ retain: true })
+    if (stopping) return
+    animation?.cancel({ retain: true })
     if (!isCurrent() || reason.name === 'AbortError' || reason.code === 'ERR_CANCELED') return
+    if (rangeMode) await showRangeResults()
+    if (!isCurrent()) return
     planningTask.value = { ...planningTask.value, status: 'failed' }
     planner.planningMessage = planner.points.length ? '规划中断，保留已显示的航线' : apiErrorMessage(reason)
     error.value = apiErrorMessage(reason)
     setTimeout(() => { error.value = '' }, 3000)
   } finally {
     controller.signal.removeEventListener('abort', abortAnimation)
-    if (isCurrent()) {
+    if (isCurrent() && !stopping) {
       searchProgress.value = null
       if (!planningPublished.value) demo.dismiss()
       planner.planning = false
@@ -1317,6 +1431,7 @@ const scheduleAutomaticPlan = () => {
   if (!temporalPlanningEnabled.value) return
   clearTimeout(autoPlanTimer)
   cancelPlanning()
+  if (planningEntry.value === 'recommended') clearRecommendations()
   exitFixedRoute()
   planner.points = []
   routePoints = []
@@ -1376,7 +1491,8 @@ const persistRoute = async () => {
     savedReceipt.value = { key, record: saved }
     if (currentRouteKey.value === key) activeRouteId.value = saved.route_id
     savedRoutes.value = [saved, ...savedRoutes.value.filter(route => route.route_id !== saved.route_id)]
-    savedRouteNotice.value = currentRouteKey.value === key ? '航线已保存，可选择导出格式。' : '已保存提交时的航线；当前航线已更新。'
+    savedRouteNotice.value = saved.sync_status === 'pending' ? '已保存到本机，等待同步。' :
+      currentRouteKey.value === key ? '航线已保存，可选择导出格式。' : '已保存提交时的航线；当前航线已更新。'
     clearTimeout(savedRouteNoticeTimer)
     savedRouteNoticeTimer = setTimeout(() => { savedRouteNotice.value = '' }, 4000)
     void refreshRoutes()
@@ -1450,7 +1566,7 @@ const focusArea = ({ kind, value }) => {
   if (target) mapRef.value?.focusArea(target)
 }
 
-const applyTimes = async ({ autoLoad = true, background = false, preferredLevel } = {}) => {
+const applyTimes = async ({ autoLoad = true, background = false, preferredLevel, settleMs = 0, retryTarget } = {}) => {
   const source = selection.source
   const generation = ++timesGeneration
   const previousLookahead = options.lookahead
@@ -1461,22 +1577,33 @@ const applyTimes = async ({ autoLoad = true, background = false, preferredLevel 
     Object.assign(options, { cycles: [], forecast_hours: [], valid_times: [], levels: [], source: '', lookahead: undefined, remote_sync: undefined })
   }
   try {
-    const response = await getTimes(source)
-    if (generation !== timesGeneration || source !== selection.source) return
+    const response = await mapCatalogue.fetch(source, { settleMs })
+    if (!response || generation !== timesGeneration || source !== selection.source) return false
+    if (retryTarget && JSON.stringify(retryTarget) !== selectedMapKey.value) return false
+    acceptMapCatalogue(source, response)
     if (source === 'wrf') scheduleWrfPolling(response.remote_sync)
     if (source === 'gfs') scheduleGfsPolling(response.download)
     if (response.download?.running) startDownloadPolling()
     const availableTimes = response.wind_time_model === NATIVE_WRF_TIME_MODEL
-      ? (response.valid_times || []) : keepUpcomingTimes(response.valid_times || [])
+      ? (response.valid_times || []) : keepUpcomingTimes(response.valid_times || [], source !== 'gfs')
     Object.assign(options, { ...response, valid_times: availableTimes })
-    const defaultTime = source === 'wrf'
+    const defaultTime = retryTarget
+      ? availableTimes.find(row => row.cycle === retryTarget.cycle && Math.round(row.forecast_hour*60) === retryTarget.forecastMinutes)
+      : source === 'wrf'
       ? chooseWrfTime(options.valid_times, background ? selection.validTime : '', response.lookahead, previousLookahead)
       : chooseGfsTime(options.valid_times || [], background ? selection.validTime : '', pickDefaultTime(options.valid_times || []))
     if (!defaultTime) {
+      selection.validTime = ''
+      selection.cycle = ''
+      selection.forecastHour = null
       wind.value = undefined
       heatmap.value = undefined
       metadata.value = undefined
       analysis.value = undefined
+      if (retryTarget) {
+        showTemporaryError('所选批次的风场时刻已更新，请重新选择。')
+        return false
+      }
       if (response.download?.running) {
         showTemporaryError('GFS 数据正在下载，完成后将自动刷新。')
         return
@@ -1487,10 +1614,13 @@ const applyTimes = async ({ autoLoad = true, background = false, preferredLevel 
     }
     selection.validTime = defaultTime.label || ''
     selection.cycle = defaultTime.cycle || options.cycles.at(-1)
-    selection.forecastHour = defaultTime.forecast_hour || options.forecast_hours[0]
+    selection.forecastHour = defaultTime.forecast_hour ?? options.forecast_hours[0]
     selection.level = (!customDrawing.value.active && preferredLevel) || fixedRouteSelection.value?.level || (options.levels.includes(selection.level) ? selection.level : (options.levels.includes('100m AGL') ? '100m AGL' : options.levels.at(-1)))
     const newSelection = [selection.validTime, selection.cycle, selection.forecastHour, selection.level].join('|')
-    if (autoLoad && (!background || previousSelection !== newSelection || previousRevision !== response.forecast_revision || !metadata.value)) await loadWindField({ snapshot: !background })
+    if (autoLoad && (retryTarget || !background || previousSelection !== newSelection || previousRevision !== response.forecast_revision || !metadata.value)) {
+      await loadWindField({ snapshot: !background, revisionRetry:Boolean(retryTarget) })
+    }
+    return generation === timesGeneration && source === selection.source
   } catch (reason) {
     if (generation !== timesGeneration || source !== selection.source) return
     if (source === 'wrf') scheduleWrfPolling()
@@ -1513,11 +1643,28 @@ watch(() => selection.validTime, (validTime) => {
   }
 })
 
+watch(() => [selection.source, selection.validTime, selection.level], () => {
+  ++snapshotGeneration
+  windRequestController?.abort()
+  pointRequestController?.abort()
+  loading.value = false
+}, { flush:'sync' })
+
 watch(() => selection.source, async (source) => {
   timesGeneration += 1
+  mapCatalogue.cancel()
   stopWrfPolling()
   stopGfsPolling()
   stopDownloadPolling()
+  selection.validTime = ''
+  selection.cycle = ''
+  selection.forecastHour = null
+  error.value = ''
+  wind.value = undefined
+  heatmap.value = undefined
+  metadata.value = undefined
+  snapshotRenderKey.value = ''
+  paintedSnapshot.value = null
   if (switchingFixedRoute) {
     flightSettings.averageGroundSpeedMps = source === 'gfs' ? 50 : 10
     return
@@ -1532,8 +1679,8 @@ watch(() => selection.source, async (source) => {
     metadata.value = undefined
     return
   }
-  await applyTimes()
-  if (previousBaseline && selection.source === source && !customDrawing.value.active) {
+  const accepted = await applyTimes({ settleMs:120 })
+  if (accepted && previousBaseline && selection.source === source && !customDrawing.value.active) {
     await activateRecommendationBaseline({ ...previousBaseline, source, level: selection.level,
       cycle: selection.cycle, forecast_hour: selection.forecastHour })
   }
@@ -1580,11 +1727,6 @@ watch(() => [planner.departureMode, planner.departureMode === 'scheduled' ? plan
   if (suppressPlannerAutoClear || planningEntry.value === 'recommended') return
   if (temporalPlanningEnabled.value) scheduleAutomaticPlan()
 })
-watch(() => [recommendationRange.enabled, recommendationRange.departureStartAt, recommendationRange.departureEndAt], () => {
-  if (suppressPlannerAutoClear) return
-  if (planningEntry.value === 'recommended') clearPlannedRoute({keepEndpoints:true})
-  else if (recommending.value || recommendation.value?.mode === 'fixed_route') clearRecommendations()
-})
 watch(() => selection.level, (level) => {
   if (fixedRouteSelection.value?.v3) return
   if (temporalPlanningEnabled.value && !switchingFixedRoute) { scheduleAutomaticPlan(); return }
@@ -1608,7 +1750,7 @@ watch(() => JSON.stringify([options.forecast_revision ?? options.remote_sync?.la
     if (current.ephemeral && !current.v3) {
       const { dataset_id, initial_profile, profile_signature, ...geometry } = current
       const fresh = { ...geometry, planning_key: newBaselineVersion(),
-        weather_selection: { cycle: selection.cycle, valid_time: selection.validTime } }
+        weather_selection: { cycle:selectedMap.value?.cycle, map_revision:selectedMap.value?.mapRevision } }
       fixedRouteSelection.value = fresh
       departureEvaluator.select(fresh, departureConfiguration())
     } else departureEvaluator.update(departureConfiguration())
@@ -1636,6 +1778,13 @@ const replayDockStyle = useAdaptiveReplayDock(dockEl, () => [
   customDrawing.value.active, replayDockVisible.value,
 ])
 
+async function backendSwitched() {
+  // The default planning node can change independently of the map catalogue.
+  // Its own forecast polling and revision checks keep map selections current.
+  if (planner.planning || recommending.value) return
+  await refreshRoutes()
+}
+
 onMounted(async () => {
   dockObserver = new ResizeObserver(([entry]) => { dockHeight.value = Math.ceil(entry.target.getBoundingClientRect().height) })
   if (dockEl.value) dockObserver.observe(dockEl.value)
@@ -1648,6 +1797,9 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  mapCatalogue.cancel()
+  clearTimeout(errorTimer)
+  rangePrompt.cancel()
   snapshotGeneration += 1
   windRequestController?.abort()
   routeSaveDisposed = true
@@ -1674,31 +1826,50 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell workspace" :class="{ 'compact-workspace': compact, 'is-resizing': resizing }" :style="layoutStyle">
-    <header class="workspace-header">
-      <span class="system-emblem"><WorkspaceIcon name="flight" /></span>
-      <h1><span class="system-brand">御风智航</span>-面向低空无人机通航决策的风场预报平台</h1>
-    </header>
+    <WorkspaceNavigation :active="controlTab" :saving="customDrawing.saving" :settings-open="settingsOpen" :signing-out="signingOut"
+      @select="switchControlTab" @reset="workspace.reset" @settings="settingsOpen = true" @sign-out="signOut">
+      <PlatformStatus @switch="backendSwitched" />
+    </WorkspaceNavigation>
     <div v-if="compact && (panels.leftOpen || panels.rightOpen)" class="panel-backdrop" @click="workspace.showMap()"></div>
-    <WorkspacePanel side="left" title="规划与航线" :width="panels.leftWidth" :visible="panels.leftOpen" :compact="compact"
+    <WorkspacePanel side="left" title="操作面板" :width="panels.leftWidth" :visible="panels.leftOpen" :compact="compact"
       @toggle="panels.leftOpen ? workspace.close('left') : workspace.open('left')">
-      <ControlPanel ref="controlPanelRef" :native-level="fixedRouteSelection?.v3 ? fixedRouteSelection.level : ''" :replay-active="flightMode" :options="options" :selection="selection" :layers="layers" :thresholds="thresholds" :flight-settings="flightSettings" :planner="planner" :saved-routes="savedRoutes" :area-selection="areaSelection" :area-presets="areaPresets" :loading="windLoading" :picking="picking" :drawing-active="customDrawing.active" :drawing-saving="customDrawing.saving" :saved-current="Boolean(savedCurrent)" :saving-route="savingRoute" :save-error="saveError" :planning-status="planningStatus" :recommendation-baseline="recommendationBaseline" :recommendation-range="recommendationRange" :planning-entry="planningEntry" :detour-segment="detourSegment" :max-detour-percent="maxDetourPercent" :recommending="recommending" :previewing-recommendation="Boolean(recommendationPreview)" @detour-segment="detourSegment = $event" @detour-limit="maxDetourPercent = $event" @recommend-detour="runDetourRecommendation" @cancel-recommendation="stopRecommendation" @export-route="exportCurrentRoute" @notice="showTemporaryError" @draw-custom-route="beginCustomDrawing" @recommend-range="runRangeRecommendation" @reload="loadWindField" @clear-route="clearRoute" @pick-start="beginPicking('start')" @pick-end="beginPicking('end')" @plan-route="runPlan" @cancel-plan="stopPlanning" @save-route="persistRoute" @load-routes="refreshRoutes" @delete-route="removeRoute" @focus-area="focusArea" @import-route-file="importRouteFile" />
+      <ControlPanel ref="controlPanelRef" v-model:settings-open="settingsOpen" :active-tab="controlTab"
+        :native-level="fixedRouteSelection?.v3 ? fixedRouteSelection.level : ''" :replay-active="flightMode" :options="options" :selection="selection" :layers="layers" :thresholds="thresholds" :flight-settings="flightSettings" :planner="planner" :saved-routes="savedRoutes" :area-selection="areaSelection" :area-presets="areaPresets" :loading="windLoading" :picking="picking" :drawing-active="customDrawing.active" :drawing-saving="customDrawing.saving" :saved-current="Boolean(savedCurrent)" :saving-route="savingRoute" :save-error="saveError" :planning-status="planningStatus" :recommendation-baseline="recommendationBaseline" :recommendation-range="recommendationRange" :planning-entry="planningEntry" :detour-segment="detourSegment" :max-detour-percent="maxDetourPercent" :recommending="recommending" :previewing-recommendation="Boolean(recommendationPreview)" @detour-segment="detourSegment = $event" @detour-limit="maxDetourPercent = $event" @recommend-detour="runDetourRecommendation" @cancel-recommendation="stopRecommendation" @export-route="exportCurrentRoute" @notice="showTemporaryError" @draw-custom-route="beginCustomDrawing" @recommend-range="rangePrompt.open('replan')" @reload="loadWindField" @clear-route="clearRoute" @pick-start="beginPicking('start')" @pick-end="beginPicking('end')" @plan-route="runPlan" @cancel-plan="stopPlanning" @save-route="persistRoute" @load-routes="refreshRoutes" @delete-route="removeRoute" @focus-area="focusArea" @import-route-file="importRouteFile" />
     </WorkspacePanel>
-    <WorkspacePanel side="right" title="通航决策" :width="panels.rightWidth" :visible="panels.rightOpen" :compact="compact"
+    <WorkspacePanel side="right" :title="showWindOverview ? '区域风场概况' : '通航决策'"
+      :heading-icon="showWindOverview ? 'weather' : 'decision'" :width="panels.rightWidth" :visible="panels.rightOpen" :compact="compact"
       @toggle="panels.rightOpen ? workspace.close('right') : workspace.open('right')">
-      <AnalysisPanel :route-active="planner.points.length > 1" :planning-status="planningStatus" :metadata="displayMetadata" :analysis="displayAnalysis" :thresholds="thresholds" :departure-windows="departureWindows" :replay="analysisReplay" :auto-replan="temporalPlanningEnabled" :recommendation="recommendation" :recommendation-preview="recommendationPreview?.id" :recommendation-selected="rangeSelection.selectedId" :recommendation-pending="rangeSelection.pendingId" :adopting-recommendation="adoptingRecommendation" :recommending="recommending || planner.planning" @recommendation-preview="previewRecommendation" @recommendation-select="selectRangeRecommendation" @recommendation-adopt="adoptRecommendation" @recommendation-close="closeRecommendationPreview" @recommendation-cancel="stopRecommendation" :playhead-sample-index="aircraftPosition?.sampleIndex" :selected-sample-index="selectedRouteSampleIndex" @sample-select="selectRouteSample" @departure-select="chooseDeparture" @depart-now="chooseCurrentDeparture" @window-cancel="departureEvaluator.stop()" />
+      <RegionalWindOverview v-if="showWindOverview && panels.rightOpen" :wind="displayWind" :heatmap="displayHeatmap"
+        :area="windOverviewArea" :thresholds="thresholds" :state="windOverviewState" />
+      <AnalysisPanel v-else-if="!showWindOverview" :route-active="planner.points.length > 1" :planning-status="planningStatus" :metadata="displayMetadata" :analysis="displayAnalysis" :thresholds="thresholds" :departure-windows="departureWindows" :replay="analysisReplay" :specified-time-plan="temporalPlanningEnabled && planningEntry === 'specified'" :recommendation="recommendation" :recommendation-preview="recommendationPreview?.id" :recommendation-selected="rangeSelection.selectedId" :recommendation-pending="rangeSelection.pendingId" :adopting-recommendation="adoptingRecommendation" :recommending="recommending || planner.planning" @recommendation-preview="previewRecommendation" @recommendation-select="selectRangeRecommendation" @recommendation-adopt="adoptRecommendation" @recommendation-close="closeRecommendationPreview" @recommendation-cancel="stopRecommendation" :playhead-sample-index="aircraftPosition?.sampleIndex" :selected-sample-index="selectedRouteSampleIndex" @sample-select="selectRouteSample" @departure-select="chooseDeparture" @depart-now="chooseCurrentDeparture" @window-cancel="departureEvaluator.stop()" />
     </WorkspacePanel>
-    <WindMap ref="mapRef" :recommendations="recommendation?.mode === 'departure_range' ? undefined : recommendation?.recommendations" :recommendation-preview="Boolean(recommendationPreview)" :detour-endpoints="detourEndpoints" :search-progress="null" :planning-points="planningDemo.active ? planningDemo.points : undefined" :layout-insets="insets" :dock-height="dockHeight" :wind="renderWind" :heatmap="renderHeatmap" :frame-key="mapFrameKey" @wind-frame-ready="windFrameReady" :metadata="displayMetadata" :layers="layers" :thresholds="thresholds" :analysis="displayAnalysis" :planner="planner" :flight-mode="flightMode" :flight-profile="planningDemo.active ? planningDemo.profile : flightReplay.result" :aircraft-position="aircraftPosition" :selected-sample-index="selectedRouteSampleIndex" :custom-drawing="customDrawing" @drawing-point-add="drawing.add($event)" @drawing-point-move="drawing.move($event.index, $event)" @point-click="handleMapClick" @route-created="runRouteAnalysis" @zoom-changed="useZoomDefaultLayer" />
+    <WindMap ref="mapRef" :recommendations="recommendation?.mode === 'departure_range' ? undefined : recommendation?.recommendations" :recommendation-preview="Boolean(recommendationPreview)" :detour-endpoints="detourEndpoints" :search-progress="null" :planning-points="planningDemo.active ? planningDemo.points : undefined" :layout-insets="insets" :dock-height="dockHeight" :wind="renderWind" :heatmap="renderHeatmap" :wrf-domain="wrfDomain" :gfs-background="gfsBackground" :frame-key="mapFrameKey" @wind-frame-ready="windFrameReady" @view-change="mapViewport = $event" :metadata="displayMetadata" :layers="layers" :thresholds="thresholds" :analysis="displayAnalysis" :planner="planner" :flight-mode="flightMode" :flight-profile="planningDemo.active ? planningDemo.profile : flightReplay.result" :aircraft-position="aircraftPosition" :selected-sample-index="selectedRouteSampleIndex" :custom-drawing="customDrawing" @drawing-point-add="drawing.add($event)" @drawing-point-move="drawing.move($event.index, $event)" @point-click="handleMapClick" @route-created="runRouteAnalysis" @zoom-changed="useZoomDefaultLayer" />
+    <div v-if="mapSearchFeedback" class="map-search-feedback">
+      <div class="map-search-card">
+        <strong role="status"><span class="loading-spinner" aria-hidden="true"></span>{{ mapSearchFeedback.label }}</strong>
+        <small v-if="mapSearchFeedback.detail">{{ mapSearchFeedback.detail }}</small>
+      </div>
+    </div>
     <div ref="dockEl" class="map-dock" :style="replayDockStyle" :class="{ 'beside-wind-legend': layers.heatmap || layers.velocity, 'replay-dock': !customDrawing.active }">
-      <CustomRouteDrawingControls :purpose="drawingPurpose" :draft="customDrawing" :selection="selection" :speed="flightSettings.averageGroundSpeedMps" @rename="drawing.rename($event)" @undo="drawing.undo()" @clear="drawing.clear()" @cancel="cancelCustomDrawing" @save="completeCustomDrawing" />
+      <CustomRouteDrawingControls  :draft="customDrawing" :selection="selection" :speed="flightSettings.averageGroundSpeedMps" @rename="drawing.rename($event)" @undo="drawing.undo()" @clear="drawing.clear()" @cancel="cancelCustomDrawing" @save="rangePrompt.open('drawing')" />
       <Transition name="replay-panel">
         <FlightReplayControls v-if="!recommendationPreview && replayDockVisible" :replay="analysisReplay" @play="playFlight" @pause="replay.pause()" @seek="seekFlight($event)" @rate-change="replay.setRate($event)" @mode-change="setProfileMode" @retry="retryFlight()" />
       </Transition>
     </div>
+    <DepartureRangeDialog v-if="rangeDialogKind" :previous="recommendationRange" :options="options" :selection="selection"
+      @cancel="rangePrompt.cancel()" @confirm="rangePrompt.confirm($event).catch(reason => showTemporaryError(reason.message))" />
     <div v-if="error" class="error-toast" role="alert" @click="error = ''">{{ error }}</div>
     <div v-else-if="savedRouteNotice" class="error-toast route-saved-toast" role="status" @click="savedRouteNotice = ''">{{ savedRouteNotice }}</div>
   </div>
 </template>
 
 <style scoped>
+.map-search-feedback { position:absolute; z-index:650; top:var(--map-top); left:calc(var(--map-left) + 45px);
+  right:calc(var(--map-right) + 14px); display:flex; justify-content:center; pointer-events:none; }
+.map-search-card { max-width:100%; padding:8px 14px; border:1px solid #5a8d9e; border-radius:7px;
+  background:#102330f2; color:#eefbff; box-shadow:0 2px 8px #0004; }
+.map-search-card strong { display:flex; align-items:center; gap:8px; font-size:14px; }
+.map-search-card small { display:block; margin-top:4px; color:#c5dbe6; font-size:12px; font-variant-numeric:tabular-nums; }
+@media (prefers-reduced-motion:reduce) { .map-search-card .loading-spinner { animation:none; } }
 .route-saved-toast { color: #d6fff2; background: rgba(7, 48, 39, .96); border-color: #44d7b680; box-shadow: 0 8px 24px #0008; }
 </style>

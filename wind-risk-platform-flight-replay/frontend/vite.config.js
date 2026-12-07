@@ -1,8 +1,17 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { createPlatformSession } from './scripts/platformSession.mjs'
+
+const session = createPlatformSession()
+const apiProxy = {
+  '/api': {
+    target: `http://127.0.0.1:${process.env.BACKEND_PORT || 8001}`,
+    ws: true, timeout: 7260000, proxyTimeout: 7260000, ...session.proxy,
+  },
+}
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), session.plugin],
   build: {
     rollupOptions: {
       output: {
@@ -12,7 +21,8 @@ export default defineConfig({
           const path = id.replaceAll('\\', '/')
           if (path.includes('/node_modules/element-plus/es/components/')) {
             const component = path.split('/element-plus/es/components/')[1].split('/')[0]
-            return `ui-${component.startsWith('select') ? 'select' : component === 'table' ? 'table' : 'common'}`
+            if (/^(date-picker|time-picker)/.test(component)) return 'ui-date-time'
+            return component === 'table' ? 'ui-table' : 'ui-common'
           }
           if (path.includes('/node_modules/echarts/')) return 'charts'
           if (path.includes('/node_modules/zrender/')) return 'chart-renderer'
@@ -24,17 +34,13 @@ export default defineConfig({
   preview: {
     host: '0.0.0.0', port: Number(process.env.FRONTEND_PORT || 5174), strictPort: true,
     allowedHosts: ['.trycloudflare.com'],
-    proxy: {
-      '/api': { target: `http://127.0.0.1:${process.env.BACKEND_PORT || 8001}`, ws: true, timeout: 7260000, proxyTimeout: 7260000 },
-    },
+    proxy: apiProxy,
   },
   server: {
     allowedHosts: ['.trycloudflare.com'],
     watch: { ignored: ['**/*.LICENSE.md', '**/public/licenses/**'] },
     port: Number(process.env.FRONTEND_PORT || 5174),
     strictPort: true,
-    proxy: {
-      '/api': { target: `http://127.0.0.1:${process.env.BACKEND_PORT || 8001}`, ws: true, timeout: 7260000, proxyTimeout: 7260000 },
-    },
+    proxy: apiProxy,
   },
 })

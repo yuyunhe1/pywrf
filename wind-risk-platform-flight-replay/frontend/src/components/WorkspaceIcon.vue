@@ -10,6 +10,9 @@ const paths = {
   recommended: ['M12 3a9 9 0 1 0 9 9', 'M12 7v5l3 2', 'm18 2 1 3 3 1-3 1-1 3-1-3-3-1 3-1 1-3Z'],
   history: ['M3 11a9 9 0 1 1 2 7', 'M3 5v6h6', 'm11 8 5 4-5 4V8Z'],
   settings: ['M4 6h16M4 12h16M4 18h16', 'M8 3v6M16 9v6M10 15v6'],
+  layout: ['M3 4h18v16H3V4Z', 'M8 4v16M16 4v16'],
+  logout: ['M11 4H4v16h7', 'M10 12h11m-4-4 4 4-4 4'],
+  arrow: ['M4 12h16m-6-6 6 6-6 6'],
 }
 </script>
 

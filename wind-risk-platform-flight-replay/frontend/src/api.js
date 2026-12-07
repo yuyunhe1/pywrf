@@ -7,8 +7,15 @@ import { createPageRouteCache,createPagePlanningGate } from './utils/pagePlannin
 import { isV3Route, pollV3Windows, createWindowRequestCoordinator } from './utils/v3Windows.js'
 import { createWindRequestCache } from './utils/windRequestCache.js'
 import { decodeWindPacket, windFrameFields, WIND_FRAME_MIME } from './utils/windFrameCodec.js'
+import { weatherTimeParams } from './utils/mapSelection.js'
 
 const api = axios.create({ baseURL: '/api', timeout: 60000 })
+api.interceptors.response.use(undefined, error => {
+  if (error.response?.headers?.['x-platform-session'] === 'required') {
+    globalThis.window?.dispatchEvent(new Event('platform-session-expired'))
+  }
+  return Promise.reject(error)
+})
 const windRequests = createWindRequestCache()
 const weatherRevisions = new Map()
 const forecastRevisions = new Map()
@@ -35,27 +42,30 @@ export const CHINA_BBOX = [73, 18, 135, 54]
 
 const selectionParams = (selection, bbox) => ({
   source: selection.source,
-  ...(selection.validTime ? { valid_time: selection.validTime } : { cycle: selection.cycle, forecast_hour: selection.forecastHour }),
+  ...weatherTimeParams(selection),
+  revision: selection.mapRevision ?? forecastRevisions.get(selection.source),
   level: selection.level,
   ...(bbox ? { bbox: bbox.join(',') } : {}),
 })
 
 const containsPoint = (bbox, lon, lat) => bbox && lon >= bbox[0] && lon <= bbox[2] && lat >= bbox[1] && lat <= bbox[3]
 
-export const getTimes = (source = 'gfs') => api.get('/times', { params: { source } }).then(({ data }) => {
+export const getTimes = (source = 'gfs', signal, { autoDownload } = {}) =>
+  api.get('/times', { params: { source, auto_download: autoDownload }, signal }).then(({ data }) => data)
+export const acceptMapCatalogue = (source, data) => {
   const revision = JSON.stringify([data.forecast_revision, data.planning_runtime_id, data.wind_time_model])
   forecastRevisions.set(source, data.forecast_revision)
   if (weatherRevisions.get(source) !== revision) {
     windRequests.invalidate((key) => key.startsWith(`snapshot:${source}:`))
     weatherRevisions.set(source, revision)
   }
-  return data
-})
+}
 export const getGfsDownloadStatus = () => api.get('/gfs/download-status').then(({ data }) => data)
 const routeEvaluation = (route, configuration, kind, signal) => {
   const transient = typeof route === 'object' && route.ephemeral
   const payload = transient ? { ...route.weather_selection, points: route.points, level: route.level, name: route.name,
-    dataset_id: route.dataset_id, ...configuration } : configuration
+    dataset_id: route.dataset_id, ...configuration } : { ...configuration }
+  if (payload.dataset_id) delete payload.map_revision
   const url = transient ? `/route/${kind}` : `/routes/${encodeURIComponent(route)}/${kind}`
   return api.post(url, payload, { signal }).then(({ data }) => data)
 }
@@ -72,7 +82,7 @@ export const getDepartureWindows = (route, configuration, signal, onProgress) =>
 export const getFlightProfile = (route, configuration, signal) => isV3Route(route)
   ? api.post('/route/v3/flight-profile', v3Payload(route, configuration), { signal, timeout: 75000 }).then(({ data }) => data)
   : routeEvaluation(route, configuration, 'flight-profile', signal)
-export const getV3Snapshot = (route, configuration) => api.post('/route/v3/snapshot', v3Payload(route, configuration), { timeout: 75000 }).then(({ data }) => data)
+export const getV3Snapshot = (route, configuration, signal) => api.post('/route/v3/snapshot', v3Payload(route, configuration), { signal, timeout: 75000 }).then(({ data }) => data)
 export const getReplayWind = (datasetId, at, signal, { prefetch = false } = {}) => datasetId.startsWith('v3_')
   ? weatherRequest(`replay:${datasetId}:${at}`, '/flight-replay/wind', { dataset_id: datasetId, at }, signal, prefetch ? 0 : 1)
   : binaryWeatherRequest(`replay:${datasetId}:${at}`, '/wind/frame', { dataset_id: datasetId, at }, signal, prefetch ? 0 : 1)
@@ -94,13 +104,10 @@ export const getReplayWindFrames = async (datasetId, times, signal) => {
     return Array.isArray(value) ? value[0] : value
   })
 }
-export const getWindField = async (selection, bbox = CHINA_BBOX, { signal } = {}) => {
-  const params = { source: selection.source, level: selection.level, revision: forecastRevisions.get(selection.source),
-    ...(selection.cycle && Number.isFinite(Number(selection.forecastHour))
-      ? { cycle: selection.cycle, forecast_minutes: Math.round(Number(selection.forecastHour) * 60) }
-      : { valid_time: selection.validTime }), ...(bbox ? { bbox: bbox.join(',') } : {}) }
+export const getWindField = async (selection, bbox = CHINA_BBOX, { signal, background = false } = {}) => {
+  const params = selectionParams(selection, bbox)
   const frames = await binaryWeatherRequest(`snapshot:${selection.source}:${weatherRevisions.get(selection.source)}:frame:${JSON.stringify(params)}`,
-    '/wind/frame', params, signal)
+    '/wind/frame', params, signal, background ? 0 : 1)
   const fields = windFrameFields(frames[0])
   if (!fields) throw Error(frames[0]?.reason || '该时刻风场数据不足')
   return fields
@@ -114,20 +121,20 @@ export const getWind = (selection, bbox = CHINA_BBOX, { signal } = {}) => snapsh
 export const getHeatmap = (selection, bbox = CHINA_BBOX, { signal } = {}) => snapshotWeather('heatmap', selection, bbox, signal)
 export const getPoint = (selection, lon, lat, { bbox = CHINA_BBOX, signal } = {}) =>
   api.get('/point', { params: { ...selectionParams(selection, containsPoint(bbox, lon, lat) ? bbox : undefined), lon, lat }, signal }).then(({ data }) => data)
-export const analyzeRoute = (selection, points, thresholds, windShear) =>
+export const analyzeRoute = (selection, points, thresholds, windShear, signal) =>
   api.post('/route/analyze', {
     points,
-    ...(selection.validTime ? { valid_time: selection.validTime } : { cycle: selection.cycle, forecast_hour: selection.forecastHour }),
+    ...weatherTimeParams(selection), map_revision:selection.mapRevision ?? forecastRevisions.get(selection.source),
     source: selection.source,
     level: selection.level,
     thresholds,
     wind_shear: windShear,
-  }).then(({ data }) => data)
+  }, {signal}).then(({ data }) => data)
 export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_lpa_star', aircraftModel = 'fixed_wing', planningStrategy = 'wind_avoidance', windShear, progress = {}) => planningGate.run(async owner => {
   const payload = {
     client_instance_id: owner.client_instance_id,client_request_sequence:owner.client_request_sequence,
     start, end,
-    ...(selection.validTime ? { valid_time: selection.validTime } : { cycle: selection.cycle, forecast_hour: selection.forecastHour }),
+    ...weatherTimeParams(selection), map_revision:selection.mapRevision ?? forecastRevisions.get(selection.source),
     source: selection.source,
     level: selection.level,
     thresholds,
@@ -148,7 +155,7 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
   const epoch=pageRouteCache.epoch
   const classic=plannerType!=='wrf_v3'
   if (classic) {
-    version=await api.get('/times',{params:{source:selection.source,auto_download:false},signal:owner.signal,timeout:15000}).then(({data})=>data)
+    version=await api.get('/times',{params:{source:selection.source,auto_download:false,purpose:'planning'},signal:owner.signal,timeout:30000}).then(({data})=>data)
     if (progress.departureRange) {
       Object.assign(payload, progress.departureRange, { cycle:selection.cycle, planning_strategy:'wind_avoidance',
         optimize_during_display:false, stop_on_first_feasible:false })
@@ -162,7 +169,8 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
     if (cached && !progress.forceReplan && isDisplayableRoute(cached)) {
       try {
         const profile=await getFlightProfile({...cached.route_context,points:cached.points,source:payload.source,
-          level:payload.level,dataset_id:undefined,ephemeral:true,weather_selection:{cycle:selection.cycle,valid_time:selection.validTime}},
+          level:payload.level,dataset_id:undefined,ephemeral:true,weather_selection:{
+            ...weatherTimeParams(selection),map_revision:payload.map_revision}},
           {source:payload.source,departure_at:payload.departure_at || version.server_time || new Date(Date.now()).toISOString(),thresholds:payload.thresholds,
             wind_shear:payload.wind_shear,average_ground_speed_mps:payload.average_ground_speed_mps},owner.signal)
         if (profile.analysis.navigation_allowed) {
@@ -206,6 +214,7 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
   })
 },{signal:progress.signal,onWaiting:()=>progress.onStatus?.({status:'waiting_for_previous',elapsed_seconds:0,message:'正在释放上次规划资源'})})
 export const getRecommendationJob = id => api.get(`/route/recommendation/jobs/${id}`).then(({ data }) => data)
+export const cancelRecommendationJob = id => api.delete(`/route/recommendation/jobs/${id}`, {timeout:6000}).then(({data})=>data)
 const pollOwnedRecommendation = (payload, progress = {}) => pollRecommendationJob({ ...progress,
   initialDisplayDelayMs: payload.mode === 'departure_range' || payload.stop_on_first_feasible || payload.optimize_during_display ? 0 : 30000,
   // Keep the POST alive to learn its ID; the owner sequence cancels a late
@@ -225,7 +234,22 @@ export const recommendRoute = (payload,progress={})=>planningGate.run(owner=>pol
   {...progress,signal:owner.signal}),{signal:progress.signal,
     onWaiting:()=>progress.onStatus?.({status:'waiting_for_previous',message:'正在释放上次规划资源'})})
 export const listRoutes = () => api.get('/routes').then(({ data }) => data)
-export const saveRoute = (route) => api.post('/routes', route).then(({ data }) => data)
+const pendingSaves = new Map()
+export async function saveRoute(route) {
+  const content = JSON.stringify(route)
+  let id = pendingSaves.get(content)
+  if (!id) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16))
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+    id = [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+    pendingSaves.set(content,id)
+  }
+  const { data } = await api.post('/routes',route,{ headers:{'Idempotency-Key':id} })
+  pendingSaves.delete(content)
+  return data
+}
 export const deleteRoute = (routeId) => api.delete(`/routes/${routeId}`)
 
 export const listExportedRoutes = async () => {

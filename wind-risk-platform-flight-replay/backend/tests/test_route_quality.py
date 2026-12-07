@@ -63,7 +63,7 @@ def install_probe(monkeypatch,search):
         def finish(self): return self.points,self.weather.route_cost(self.points),{}
     def weather(*args,**kwargs):
         value=LocalWeather(*args,**kwargs)
-        value.route_cost=lambda points:1. if points==loop else 20.
+        value.route_cost=lambda points, **kwargs:1. if points==loop else 20.
         return value
     class ProbePlanner:
         def __init__(self,*a,**kw): pass
@@ -77,6 +77,36 @@ def install_probe(monkeypatch,search):
 
 def candidate(points):
     return dict(points=points,planner_type='wa_lpa_star',expanded_nodes=1,arrival_labels=1,planning_time_ms=0)
+
+
+@pytest.mark.parametrize("stop_first", [False, True])
+def test_interactive_first_route_is_checked_then_same_geometry_is_refined(monkeypatch,stop_first):
+    from app.route_options import build_strategy_cost_config
+    def wind(hour,u,v):
+        u[2,3]=12.
+    data=dataset(wind)
+    route=[(0.,0.),(.05,.08),(.12,.16),(.17,.17),(.32,.16),(.42,.14),(.48,.1),(.6,0.)]
+    class OneCandidate:
+        def __init__(self,*args): pass
+        def diagnostics(self): return {}
+        def search(self,algorithm,accept):
+            assert accept(candidate([route[0],route[-1]])) is None
+            return accept(candidate(route))
+    monkeypatch.setattr(service,'SegmentedPlanner',OneCandidate)
+    monkeypatch.setattr(service,'ParallelPlanner',OneCandidate)
+    req=request(prefer_simple_route=True,stop_on_first_feasible=stop_first,optimize_during_display=True)
+    published=[]
+    with planning_scope(monotonic()+10,Event()):
+        final=service.compute_temporal_plan(req,data,[-.1,-.3,.7,.3],0,published.append)
+    assert len(published)==(1 if stop_first else 2)
+    assert len(final["points"]) < len(route)
+    if not stop_first:
+        assert published[0]["refinement"]["stage"]=="before_optional_shortcuts"
+        assert published[0]["points"]==route and final["objective_cost"]<published[0]["objective_cost"]
+    weather=LocalWeather(data,req,build_strategy_cost_config(req.planning_strategy))
+    for value in published:
+        assert value['display_quality']['acceptable'] and value['analysis']['navigation_allowed']
+        assert value['objective_cost']==pytest.approx(weather.route_cost(value['points'],scalar=True))
 
 
 def test_lower_wind_cost_cannot_publish_a_loop_and_simple_alternative_resolves_retry(monkeypatch):
@@ -141,9 +171,9 @@ def test_display_finish_allows_the_remaining_quality_retry_then_releases():
     finally:manager.shutdown()
 
 
-def test_quality_retry_can_extend_the_initial_attempt_limit_without_owner_cancellation(monkeypatch):
+def test_quality_retry_within_specified_budget_can_publish_before_fallback(monkeypatch):
     from app import recommendations
-    monkeypatch.setenv('ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS','.05')
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','.5')
     def compute(req,data,bbox,cells,publish,candidate_validator=None):
         sleep(.03)
         search_progress({'route_quality':dict(model=MODEL,status='searching_alternative',message='retry',

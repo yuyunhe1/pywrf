@@ -89,6 +89,7 @@ def _direction_main(connection, cancel, role):
                 weather = LocalWeather(dataset, request, build_strategy_cost_config(request.planning_strategy),
                                        loading_mode=message.get("weather_loading_mode", "full"))
             planner = Direction(weather, request.start, request.end, message["bbox"])
+            planner.use_window_hints = message.get("use_window_hints", False)
             planner.algorithm, planner.accept = message["algorithm"], None
             planner.kernel = LocalKernel(planner.algorithm)
             planner.calibration_scores = {}
@@ -106,6 +107,9 @@ def _direction_main(connection, cancel, role):
                         command = connection.recv()
                         if command.get("token") == token and command["type"] == "bound":
                             planner.best_cost = command["value"]
+                        elif (command.get("token") == token and command["type"] == "reverse_windows"
+                              and command.get("dataset_id") == dataset.dataset_id and role == "forward"):
+                            planner.pending_hint = command["update"]
                     batch_start, count = time.monotonic(), 0
                     alive = True
                     while count < 256 and time.monotonic() - batch_start < .05:
@@ -132,6 +136,8 @@ def _direction_main(connection, cancel, role):
                     weather_stats['source_io_delta'] = {key: value - io_before.get(key, 0)
                         for key, value in io_after.items() if type(value) in (float, int)}
                     connection.send(dict(type="batch", token=token, role=role, pid=os.getpid(),
+                                         reverse_windows=planner.reverse_windows.update() if role=="backward" else None,
+                                         hint_version=planner.hint_version,
                                          dataset_id=dataset_body['dataset_id'],
                                          records=planner.delta, candidates=planner.candidates, statistics=planner.stats.copy(),
                                          start=batch_start, end=time.monotonic(), count=count,

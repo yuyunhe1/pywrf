@@ -1,4 +1,6 @@
 import L from 'leaflet'
+import { windGridWindow } from '../utils/windGrid.js'
+import { clipWindCanvas, intersectCanvasRects, projectWindBounds } from '../utils/windCanvasBounds.js'
 
 let cachedHatchPattern = null
 const getHatchPattern = (context) => {
@@ -88,18 +90,22 @@ export const createWindSpeedCanvasLayer = (windSpeed, options = {}) => {
       const context = this.canvas.getContext('2d')
       context.setTransform(ratio, 0, 0, ratio, 0, 0)
       context.clearRect(0, 0, size.x, size.y)
+      if (this.options.excludeBounds) {
+        const area = [0, 0, size.x, size.y]
+        const hole = intersectCanvasRects(area, projectWindBounds(this.map, this.options.excludeBounds))
+        if (hole && hole.every((value, i) => value === area[i])) return
+        if (hole) clipWindCanvas(context, area, hole)
+      }
+      // Resetting the canvas dimensions above resets the clipping path as well.
       this.drawVisibleCells(context, topLeft)
     },
 
     drawVisibleCells(context, topLeft) {
       const { nx, ny, lo1, la1, dx, dy } = this.windSpeed.header
       const bounds = this.map.getBounds()
-      const westEdge = lo1 - dx / 2
-      const northEdge = la1 + dy / 2
-      const colStart = Math.max(0, Math.floor((bounds.getWest() - westEdge) / dx))
-      const colEnd = Math.min(nx - 1, Math.ceil((bounds.getEast() - westEdge) / dx) - 1)
-      const rowStart = Math.max(0, Math.floor((northEdge - bounds.getNorth()) / dy))
-      const rowEnd = Math.min(ny - 1, Math.ceil((northEdge - bounds.getSouth()) / dy) - 1)
+      const cells = windGridWindow(this.windSpeed.header, [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()])
+      if (!cells) return
+      const { westEdge, northEdge, colStart, colEnd, rowStart, rowEnd } = cells
 
       for (let row = rowStart; row <= rowEnd; row += 1) {
         const north = northEdge - row * dy

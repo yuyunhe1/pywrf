@@ -23,6 +23,7 @@ from .route_context import geometry_route
 from .route_jobs import RouteJobManager, TERMINAL
 from .route_options import build_strategy_cost_config
 from .route_service import haversine_km
+from .segmented_routing import FIRST_SEARCH_COUNTERS
 from .temporal_plan_service import compute_temporal_plan
 from .wrf_timeline import iso
 
@@ -74,6 +75,20 @@ def rank(card):
             card['plan'].get('objective_cost',math.inf),card['plan']['distance_km'])
 
 
+def specified_budget(request):
+    """Use a flight-time lower bound only to allocate compute, never to prune paths."""
+    base = seconds_setting('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS', 120)
+    # Existing installations sometimes intentionally set a shorter hard limit.
+    # A nonstandard base stays fixed unless a separate ceiling is supplied.
+    maximum = seconds_setting('ROUTE_PLAN_SPECIFIED_MAX_SECONDS', 600 if base == 120 else base)
+    anchors = request.required_waypoints or [request.start, request.end]
+    distance = sum(haversine_km(a, b) for a, b in zip(anchors, anchors[1:]))
+    min_flight = distance * 1000 / request.average_ground_speed_mps
+    seconds = min(maximum, base if min_flight <= 3600 else math.ceil(base * min_flight / 3600))
+    return dict(base_first_solution_seconds=base, first_solution_budget_seconds=seconds,
+                min_flight_seconds=min_flight)
+
+
 class Workflow:
     def __init__(self,request,dataset,report,publish,now=None):
         self.request,self.dataset,self.report,self.publish=request,dataset,report,publish
@@ -85,6 +100,7 @@ class Workflow:
         self.cards={}
         self.simple_seeds=[]
         self.lock=RLock()
+        self.specified_budget = specified_budget(request)
         self.attempt_seconds=seconds_setting('ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS',60)
         self.baseline=None
         self.detour_filter=None
@@ -149,16 +165,24 @@ class Workflow:
         with self.lock:
             self.attempts.append(record)
         self.update_attempt(record)
-        best=None;found=Event();started=None;last_stats=None;quality_deadline=None
+        best=None;result=None;found=Event();started=None;last_stats=None;quality_deadline=None
         queued=monotonic()
         parent=self.control
+        budget = self.specified_budget['first_solution_budget_seconds'] if initial else self.attempt_seconds
+        if initial:
+            record.update(self.specified_budget)
         class Stop:
             def cancelled_by_owner(inner):
                 return parent.cancel.is_set() or self.stopped.is_set()
             def is_set(inner):
-                return inner.cancelled_by_owner() or (not initial and found.is_set()) or (
-                    started is not None and not found.is_set() and monotonic()>=max(
-                        started+self.attempt_seconds,quality_deadline or 0))
+                if inner.cancelled_by_owner() or found.is_set():
+                    return inner.cancelled_by_owner() or not initial
+                if started is None:
+                    return False
+                deadline = started + budget
+                if not initial and quality_deadline is not None:
+                    deadline = max(deadline, quality_deadline)
+                return monotonic() >= deadline
         def observe(value):
             nonlocal last_stats,quality_deadline
             if value.get('route_quality',{}).get('status')=='searching_alternative':
@@ -172,8 +196,10 @@ class Workflow:
             with planning_scope(parent.deadline,LeaseStop()):
                 with direction_lease():
                     started=monotonic()
-                    self.update_attempt(record,status='preparing',started_monotonic=started,queue_wait_seconds=started-queued)
-                    with planning_scope(parent.deadline,Stop(),progress=observe):
+                    budget = min(budget, max(0.,parent.deadline-started))
+                    self.update_attempt(record,status='preparing',first_solution_budget_seconds=budget,started_monotonic=started,queue_wait_seconds=started-queued)
+                    with planning_scope(parent.deadline,Stop(),progress=observe,
+                                        first_solution_deadline=started + budget if initial else None):
                         req=self.request.model_copy(update={'departure_at':departure,'max_route_distance_km':None})
                         validator=None;converted={}
                         if self.request.mode=='fixed_route':
@@ -194,14 +220,18 @@ class Workflow:
                             req=req.model_copy(update={'seed_routes':[points for points in seeds
                                 if tuple(points[0])==tuple(req.start) and tuple(points[-1])==tuple(req.end)][:4]})
                         def accept(value):
-                            nonlocal best
+                            nonlocal best, last_stats
                             checkpoint()
                             candidate=(converted.get(tuple(map(tuple,value['points']))) if validator else value)
                             if candidate is None: return
                             best=deepcopy(candidate)
+                            if initial and not found.is_set():
+                                phases = candidate.get('planning_diagnostics', {}).get('first_solution_phases', {})
+                                if phases.get('search_counts'):
+                                    last_stats = {**(last_stats or {}), **phases['search_counts']}
                             self.update_attempt(record,status='found',
                                 first_feasible_seconds=record.get('first_feasible_seconds',monotonic()-started),
-                                last_improvement_seconds=monotonic()-started)
+                                last_improvement_seconds=monotonic()-started, statistics=last_stats)
                             found.set()
                             if initial: self.publish(candidate)
                             if initial: self.report({'stage':'specified_finishing' if req.stop_on_first_feasible else 'specified_improving',
@@ -214,12 +244,20 @@ class Workflow:
                         if result.get('analysis',{}).get('navigation_allowed') and not validator:
                             best=result
                         elif not best:
-                            self.update_attempt(record,status=result.get('route_status','unconfirmed'),message=result.get('planning_message'))
+                            diagnostics = result.get('planning_diagnostics', {}).get('attempts') or [{}]
+                            status = result.get('route_status','unconfirmed')
+                            self.update_attempt(record,status=status,message=result.get('planning_message'),
+                                                stop_reason=result.get('reason_code') or diagnostics[-1].get('limit_type')
+                                                or diagnostics[-1].get('stop_reason') or status)
         except PlanningCancelled:
             if parent.cancel.is_set() or self.stopped.is_set():
                 self.update_attempt(record,status='cancelled')
                 raise
-            if best is None: self.update_attempt(record,status='unconfirmed',message=f'{self.attempt_seconds:g}秒内尚未找到完整验收解')
+            if monotonic() >= parent.deadline:
+                self.update_attempt(record,status='timed_out')
+                raise PlanningTimedOut()
+            if best is None: self.update_attempt(record,status='unconfirmed',stop_reason='first_solution_deadline',
+                                                message=f'{budget:g}秒内尚未找到完整验收解')
         except PlanningTimedOut:
             if monotonic()>=parent.deadline:
                 record['status']='timed_out'
@@ -230,7 +268,12 @@ class Workflow:
         except (ValueError,OSError) as exc:
             self.update_attempt(record,status='data_insufficient',message=str(exc))
         finally:
-            diagnostics=(best or {}).get('planning_diagnostics',{})
+            diagnostics=(result or best or {}).get('planning_diagnostics',{})
+            final_stats=(diagnostics.get('attempts') or [{}])[-1]
+            if 'forward_expanded' in final_stats:
+                last_stats=final_stats
+                if final_stats.get('stop_reason') and 'stop_reason' not in record:
+                    record['stop_reason']=final_stats['stop_reason']
             preparation=diagnostics.get('full_field_load_seconds')
             if preparation is None and last_stats:
                 preparation=last_stats.get('weather',{}).get('full_field_load_seconds')
@@ -284,7 +327,9 @@ class Workflow:
     def run(self):
         checkpoint()
         if not self.dataset.frames:
-            self.report({'stage':'data_insufficient','message':self.dataset.error or '缺少同批次预报'})
+            self.report({'stage':'data_insufficient','message':self.dataset.error or '缺少同批次预报',
+                         'requested_status':'unknown','requested_reason':'data_insufficient',
+                         'requested_attempt_status':'data_insufficient'})
             return
         if self.request.mode=='specified_time':
             self.report({'stage':'specified_search','message':'正在搜索指定时刻的航线'})
@@ -293,10 +338,25 @@ class Workflow:
                 self.report({'stage':'completed','message':'指定时刻规划完成','requested_status':'allowed'})
                 return result
             original=self.attempts[0]
-            status='blocked' if '起点风速达到硬上限' in original.get('message','') else 'unknown'
-            self.report({'stage':'future_search','requested_status':status,
-                         'requested_attempt_status':original['status'],
-                         'message':'指定时刻尚未确认，正在并行寻找未来起飞方案','search_progress':None})
+            status=original['status']
+            reason=original.get('stop_reason') or status
+            if status=='data_insufficient' or (status=='quality_unconfirmed' and reason=='exhausted_graph'):
+                reason=status
+            outcome=dict(requested_status='blocked' if reason=='origin_wind_limit' else 'unknown',
+                         requested_attempt_status=status, requested_reason=reason, search_progress=None)
+            if status=='data_insufficient' or (status=='resource_limit' and reason!='arrival_labels'):
+                detail=original.get('message') or ('缺少完整预报' if status=='data_insufficient' else '计算资源受限')
+                self.report({**outcome, 'stage':status, 'message':detail+'。指定时刻的全程通航情况尚未确认。'})
+                return
+            explanation={
+                'origin_wind_limit':'指定时刻起点风速已达到硬上限',
+                'first_solution_deadline':'指定时刻的首解搜索预算已用尽，全程通航情况尚未确认',
+                'arrival_labels':'指定时刻搜索已达到时间状态数量上限，全程通航情况尚未确认',
+                'exhausted_graph':'当前搜索图中未找到满足全程约束的路径',
+                'quality_unconfirmed':'指定时刻尚未确认符合转弯要求的完整航线',
+                'route_quality_retry_exhausted':'指定时刻尚未确认符合转弯要求的完整航线',
+            }.get(reason,'指定时刻尚未找到通过全程复核的路线')
+            self.report({**outcome, 'stage':'future_search','message':explanation+'，正在比较未来起飞时刻。'})
         else:
             self.report({'stage':'baseline_windows','message':'正在评估原固定路径'})
             self.baseline=self.windows(self.request.points)
@@ -308,18 +368,27 @@ class Workflow:
                     'message':'相邻航点及允许绕行范围位于同一风场网格，无需绕行'})
                 return
         start=math.ceil(self.reference.timestamp()/60)*60
-        finish=self.dataset.frames[-1][0]-haversine_km(self.request.start,self.request.end)*1000/self.request.average_ground_speed_mps
+        finish=self.dataset.frames[-1][0]-self.specified_budget['min_flight_seconds']
         # +1h/+2h first, followed by the earlier unresolved 10-minute offsets.
         seeds=[start+3600,start+7200]
         if self.request.mode=='fixed_route': seeds.insert(0,start)
         seeds.extend(range(int(start+600),int(finish)+1,600))
-        seeds=list(dict.fromkeys(value for value in seeds if start<=value<=finish))
+        earliest=max(start,self.now().timestamp())
+        seeds=list(dict.fromkeys(value for value in seeds if earliest<=value<=finish))
+        if not seeds and self.request.mode=='specified_time':
+            self.report({'stage':'completed','search_progress':None,
+                         'message':'当前预报覆盖内没有可继续比较且能覆盖最短航程的未来起飞时刻'})
+            return
         active={};index=0
         executor=ThreadPoolExecutor(max_workers=2,thread_name_prefix='departure-attempt')
         try:
             while index<len(seeds) or active:
                 checkpoint()
-                concurrency=1 if memory_pressure() else 2
+                pressure=memory_pressure()
+                if pressure and not active:
+                    self.report({'stage':'resource_limit','message':'内存余量不足，已停止新搜索并保留确认结果'})
+                    return
+                concurrency=1 if pressure else 2
                 while len(active)<concurrency and index<len(seeds):
                     value=seeds[index];index+=1
                     if value<self.now().timestamp(): continue
@@ -350,6 +419,9 @@ class Workflow:
 
 class RecommendationJobManager(RouteJobManager):
     def _finish(self,job,status,message):
+        summary = getattr(job, "first_search_summary", None)
+        if summary and summary.get("status") in {"queued", "preparing", "searching"} and status in TERMINAL:
+            summary["status"] = status
         workflow=getattr(job,'workflow',None)
         if workflow is not None and status=='completed' and job.finish_requested.is_set():
             workflow.update(stage='completed',message=message)
@@ -388,6 +460,10 @@ class RecommendationJobManager(RouteJobManager):
             state=self.submit(start,request,preparation_seconds=preparation_seconds)
             job=self.jobs[state['job_id']]
             job.request_token=token;job.workflow={};job.workflow_revision=0
+            if request.mode == "specified_time":
+                job.first_search_summary = dict(status="queued", source=dataset.source, cycle=dataset.cycle,
+                    dataset_id=dataset.dataset_id, level=request.level, algorithm=request.planner_type,
+                    strategy=request.planning_strategy, **specified_budget(request))
         return self.snapshot(job.job_id)
 
     def _report(self,job,value):
@@ -397,6 +473,29 @@ class RecommendationJobManager(RouteJobManager):
             if job.status in TERMINAL: return
             clears_progress='search_progress' in value and value['search_progress'] is None
             progress=value.pop('search_progress',None)
+            summary = getattr(job, "first_search_summary", None)
+            if summary:
+                # Keep only scalar counters until ordinary job expiry. Closing a
+                # page still discards geometry, endpoints, seeds and candidates.
+                attempts = value.get("attempts")
+                stats = {}
+                if value.get('requested_reason'):
+                    summary['stop_reason'] = value['requested_reason']
+                    summary['status'] = value['requested_attempt_status']
+                if attempts and attempts[0].get("initial"):
+                    first = attempts[0]
+                    for key in ("status", "first_solution_budget_seconds", "queue_wait_seconds", "first_feasible_seconds",
+                                "preparation_seconds", "search_seconds", "elapsed_seconds", "stop_reason"):
+                        if first.get(key) is not None:
+                            summary[key] = first[key]
+                    stats = first.get('statistics') or {}
+                if progress and summary["status"] in {"preparing", "searching"}:
+                    stats = progress.get("statistics", {})
+                for key in FIRST_SEARCH_COUNTERS:
+                    if key in stats:
+                        summary[key] = stats[key]
+                if "full_field_load_seconds" in stats.get("weather", {}):
+                    summary["preparation_seconds"] = stats["weather"]["full_field_load_seconds"]
             if clears_progress:
                 job.search_progress=None
                 job.progress_revision+=1
@@ -427,7 +526,17 @@ class RecommendationJobManager(RouteJobManager):
         with self.lock:
             result=super().snapshot(job_id,since_revision,since_progress_revision)
             job=self.jobs[job_id]
-            workflow=deepcopy(getattr(job,'workflow',{}))
+            if getattr(job, "first_search_summary", None):
+                result["first_search_summary"] = job.first_search_summary.copy()
+            current = getattr(job, 'workflow', {})
+            if current.get('mode') != 'departure_range' and not current.get('recommendations') and not current.get('baseline_windows'):
+                # No window boundary can move with wall time. _report already
+                # versions every state change; unchanged polls need no JSON scan.
+                revision = getattr(job, 'workflow_revision', 0)
+                result.update(workflow_revision=revision, workflow=None if revision == since_workflow_revision
+                              else {**deepcopy(current), 'recommendations': []})
+                return result
+            workflow=deepcopy(current)
             is_range=workflow.get('mode')=='departure_range'
             now=_current_utc().timestamp()
             if is_range and result.get('result') and stamp(result['result']['departure_at']) < now:
@@ -468,7 +577,7 @@ class RecommendationJobManager(RouteJobManager):
 
     def _expire(self,job):
         check=getattr(job,'revision_check',None)
-        if check is not None and not check() and getattr(job,'workflow',{}).get('stage')!='forecast_changed':
+        if check is not None and getattr(job,'workflow',{}).get('stage')!='forecast_changed' and not check():
             job.workflow={'stage':'forecast_changed','recommendations':[]}
             job.workflow_revision+=1
             if job.status not in TERMINAL:

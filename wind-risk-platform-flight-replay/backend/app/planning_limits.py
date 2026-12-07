@@ -68,6 +68,24 @@ def available_memory_mb():
 
 
 def memory_pressure():
+    group_reserve = integer_setting('ROUTE_PLAN_CGROUP_RESERVE_MB', 0)
+    if group_reserve and sys.platform.startswith('linux'):
+        # The production CentOS host uses cgroup v1; modern Docker uses v2.
+        for root, maximum, usage, inactive in (
+            ('/sys/fs/cgroup/memory', 'memory.limit_in_bytes', 'memory.usage_in_bytes', 'total_inactive_file'),
+            ('/sys/fs/cgroup', 'memory.max', 'memory.current', 'inactive_file'),
+        ):
+            try:
+                folder = Path(root)
+                limit = int((folder / maximum).read_text())
+                used = int((folder / usage).read_text())
+                fields = dict(row.split() for row in (folder / 'memory.stat').read_text().splitlines())
+                remaining = (limit - used + int(fields.get(inactive, 0))) / 1024 ** 2
+            except (OSError, ValueError):
+                continue
+            if remaining < group_reserve:
+                return dict(limit_type='cgroup_memory', available_memory_mb=round(remaining,1), memory_reserve_mb=group_reserve)
+            break
     reserve = integer_setting("ROUTE_PLAN_MEMORY_RESERVE_MB", DEFAULT_MEMORY_RESERVE_MB)
     available = available_memory_mb() if reserve else None
     if available is not None and available < reserve:

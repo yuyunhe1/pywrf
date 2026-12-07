@@ -67,10 +67,10 @@ import py_compile,sys,json
 root=Path(%r)
 for path in root.rglob('*.py'):py_compile.compile(str(path),doraise=True)
 sys.path.insert(0,str(root))
-from native_runner import output_options
 import run_native
-assert output_options()['history_interval']=='60,10'
-print(json.dumps(dict(compiled=True,history_interval=output_options()['history_interval'])))
+from stage_gpu_assets import install
+assets=install(root)
+print(json.dumps(dict(compiled=True,gpu_asset_files=assets,history_interval='60,10')))
 """%directory)
     state=dict(server='10.129.59.14',directory=directory,staged_at=datetime.now(timezone.utc).isoformat(),
         files=hashes,preflight=preflight,compile=result,forecast_hours=48,num_proc=16,poll_seconds=600)

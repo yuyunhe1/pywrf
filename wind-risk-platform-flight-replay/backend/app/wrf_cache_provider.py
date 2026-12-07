@@ -157,15 +157,23 @@ def ensure_cache_file(relative_path: str) -> Path:
     raise ValueError(f"WRF 降尺度缓存文件不存在: {local_path}")
 
 
-@lru_cache(maxsize=1)
 def load_index() -> dict:
     """Load the local index; remote synchronization runs in the background."""
     path = cache_dir() / REMOTE_INDEX
     if not path.is_file():
         raise ValueError(f"找不到 WRF 缓存索引文件: {path}")
+    stat = path.stat()
+    return _read_index(path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
+@lru_cache(maxsize=1)
+def _read_index(path, modified_ns, size, inode):
     index=json.loads(path.read_text(encoding="utf-8"))
     if native_required(): validate_index(index)
     return index
+
+
+load_index.cache_clear = _read_index.cache_clear
 
 
 def refresh_cache() -> None:

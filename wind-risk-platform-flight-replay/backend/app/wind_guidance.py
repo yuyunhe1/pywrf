@@ -10,7 +10,7 @@ from time import monotonic
 import numpy as np
 
 from .planning_control import checkpoint
-from .route_service import haversine_km
+from .route_service import EARTH_RADIUS_KM, haversine_km
 from .routing import NEIGHBOURS
 from .wrf_native_schema import NATIVE_WRF_TIME_MODEL
 
@@ -50,43 +50,69 @@ class WindGuidance:
         # Missing/nominally dangerous cells retain a finite priority. They may
         # become safe at another arrival time, and must remain searchable.
         self.density=weights.alpha_distance+weights.beta_wind*np.nan_to_num(risk,nan=1)+weights.epsilon_wind_exposure*np.nan_to_num(exposure,nan=1)
+        # On a rectilinear grid, both diagonals in a rectangle have the
+        # same spherical length and the same four corner exposure weights.
+        # Share these undirected guidance costs; real flight edges remain
+        # directional and are evaluated at their actual passage times.
+        lat=np.radians(np.asarray(self.grid.lats,dtype=float))
+        lon=np.radians(np.asarray(self.grid.lons,dtype=float))
+        dlat=np.sin(np.diff(lat)[:,None]/2)**2
+        dlon=np.sin(np.diff(lon)[None,:]/2)**2
+        coslat=np.cos(lat)[:,None]
+        def km(h):
+            return 2*EARTH_RADIUS_KM*np.arcsin(np.sqrt(np.clip(h,0.,1.)))
+        adjacent_rows=np.maximum(self.density[1:],self.density[:-1])
+        self.vertical=km(dlat)*adjacent_rows
+        self.horizontal=km(coslat*coslat*dlon)*np.maximum(self.density[:,1:],self.density[:,:-1])
+        self.diagonal=km(dlat+coslat[1:]*coslat[:-1]*dlon)*np.maximum(adjacent_rows[:,:-1],adjacent_rows[:,1:])
         self.seconds=monotonic()-began
 
     def point(self,node):
         return float(self.grid.lons[node[1]]),float(self.grid.lats[node[0]])
 
-    def potential(self,target):
-        if target in self.potentials: return self.potentials[target]
-        began=monotonic()
-        values,queue={},[]
+    def _frontier(self,target):
+        pending,queue={},[]
         rows=sorted(self.rows,key=lambda row:abs(float(self.grid.lats[row])-target[1]))[:2]
         cols=sorted(self.cols,key=lambda col:abs(float(self.grid.lons[col])-target[0]))[:2]
         for row in rows:
             for col in cols:
                 node=(row,col)
                 cost=haversine_km(self.point(node),target)*self.density[node]
-                values[node]=cost;heapq.heappush(queue,(cost,node))
+                pending[node]=cost;heapq.heappush(queue,(cost,node))
+        return {},pending,queue
+
+    def potential(self,target,until=None):
+        if target not in self.potentials:
+            self.potentials[target]=self._frontier(target)
+        settled,pending,queue=self.potentials[target]
+        if until in settled or not queue: return settled
+        began=monotonic()
         count=0
         while queue:
             cost,node=heapq.heappop(queue)
-            if cost!=values[node]: continue
+            if cost!=pending.get(node): continue
+            del pending[node]
+            settled[node]=cost
             count+=1
             if count%256==0: checkpoint()
             row,col=node
             for dr,dc in NEIGHBOURS:
                 other=(row+dr,col+dc)
-                if other[0] not in self.rows or other[1] not in self.cols: continue
-                density=max(self.density[node],self.density[other])
-                if dr and dc: density=max(density,self.density[row,other[1]],self.density[other[0],col])
-                candidate=cost+haversine_km(self.point(node),self.point(other))*density
-                if candidate<values.get(other,math.inf):
-                    values[other]=candidate;heapq.heappush(queue,(candidate,other))
-        self.potentials[target]=values
+                if other[0] not in self.rows or other[1] not in self.cols or other in settled: continue
+                r,c=min(row,other[0]),min(col,other[1])
+                edges=self.diagonal if dr and dc else self.vertical if dr else self.horizontal
+                candidate=cost+edges[r,c]
+                if candidate<pending.get(other,math.inf):
+                    pending[other]=candidate;heapq.heappush(queue,(candidate,other))
+            # Pause only after relaxing this node. Future queries resume
+            # the same Dijkstra wavefront and receive a settled potential.
+            if node==until: break
         self.seconds+=monotonic()-began
-        return values
+        return settled
 
     def hint(self,point,target):
-        values=self.potential(target)
         row=int(np.abs(self.grid.lats-point[1]).argmin())
         col=int(np.abs(self.grid.lons-point[0]).argmin())
-        return values.get((row,col),haversine_km(point,target)*self.weather.config.weights.alpha_distance)
+        value=self.potential(target,until=(row,col)).get((row,col))
+        if value is not None: return value
+        return haversine_km(point,target)*self.weather.config.weights.alpha_distance

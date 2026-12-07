@@ -42,6 +42,57 @@ def make_search(data, req, graph=None):
 
 
 @pytest.mark.parametrize("algorithm", ["astar", "lpa_star", "wa_lpa_star"])
+def test_distance_corridor_can_publish_first_and_strategy_corridor_can_improve_it(algorithm):
+    def wind(hour, u, v):
+        u[2, 1:-1] = 7  # The short crossing is allowed, but the northern path has lower exposure.
+
+    req = request(planning_strategy="wind_avoidance")
+    graph = Graph({"start": req.start, "north": (0., .2), "east": (.6, .2), "goal": req.end},
+                  {"start": ["goal", "north"], "north": ["east"], "east": ["goal"]})
+    search = make_search(dataset(wind), req, graph)
+    accepted = []
+    def accept(candidate):
+        accepted.append(candidate)
+        return candidate
+    search.algorithm, search.accept = algorithm, accept
+    list(search.corridor)
+
+    assert [route["search_phase"] for route in accepted] == ["distance_corridor", "timed_corridor"]
+    short, sheltered = accepted
+    assert short["distance_km"] < sheltered["distance_km"]
+    assert short["objective_cost"] > sheltered["objective_cost"]
+    for route in accepted:
+        assert route["objective_cost"] == pytest.approx(search.weather.route_cost(route["points"], scalar=True))
+    assert search.best is sheltered
+
+
+@pytest.mark.parametrize("later_hazard", [False, True])
+def test_bounded_corridors_keep_independent_queues_and_check_actual_passage(monkeypatch, later_hazard):
+    # With four spatial states per queue, the sheltered dead ends fill the
+    # strategy queue. The distance queue has room for the gate and the goal.
+    monkeypatch.setenv("ROUTE_PLAN_MAX_TEMPORAL_LABELS", "8")
+    def wind(hour, u, v):
+        u[2, 1:4] = 7
+        if later_hazard and hour >= 1:
+            u[2, 4] = 12
+
+    req = request(planning_strategy="wind_avoidance")
+    graph = Graph({"start": req.start, "gate": (.3, 0.), "side": (0., .1),
+                   "dead": (.1, .2), "goal": req.end},
+                  {"start": ["gate", "side"], "side": ["dead"], "gate": ["goal"]})
+    search = make_search(dataset(wind), req, graph)
+    search.algorithm, search.accept = "wa_lpa_star", None
+    list(search.corridor)
+
+    if later_hazard:
+        assert search.stats["corridor_candidates"] == 0
+        assert search.best is None
+    else:
+        assert search.stats["corridor_candidates"] == search.stats["distance_corridor_candidates"] == 1
+        assert search.best["points"] == [req.start, graph.point("gate"), req.end]
+
+
+@pytest.mark.parametrize("algorithm", ["astar", "lpa_star", "wa_lpa_star"])
 def test_exhaustive_dag_later_arrival_and_dead_end_backtracking(algorithm):
     def wind(hour, u, v):
         u[:, 4] = 10 if hour < 2 else 1

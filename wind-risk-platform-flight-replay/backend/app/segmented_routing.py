@@ -7,7 +7,7 @@ and can still join a prefix or improve the objective. ETA is never a constraint.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 import heapq
 import itertools
@@ -20,12 +20,24 @@ from .departure_windows import Interval, _complement, _intersection, _merge
 from .planning_control import checkpoint, search_progress
 from .planning_limits import DEFAULT_MAX_TEMPORAL_LABELS, integer_setting, memory_pressure, process_peak_memory_mb
 from .route_service import haversine_km
+from .reverse_window_order import ReverseWindows, WindowOrder
 from .routing import NEIGHBOURS
 from .temporal_routing import TemporalSearchExhausted
 from .wind_time import frame_time, frame_boundaries, WIND_TIME_STEP_SECONDS as STEP
 from .wrf_timeline import iso
 
 MODEL = "TEN_MINUTE_BIDIRECTIONAL_INTERVAL_V1"
+
+CORRIDOR_COUNTERS = (
+    "corridor_expanded", "corridor_candidates", "distance_corridor_expanded", "distance_corridor_candidates",
+)
+FIRST_SEARCH_COUNTERS = (
+    "window_hint_updates", "window_hint_pops", "window_hint_on_time_pops",
+    "forward_expanded", "backward_expanded", "forward_labels", "backward_labels",
+    "connection_attempts", "pending_connections", "pending_validations", "complete_candidates",
+    *CORRIDOR_COUNTERS, "empty_join_queries_avoided", "indexed_join_queries",
+    "validation_submissions", "validation_without_result", "validation_seconds",
+)
 
 
 def shift(window, seconds):
@@ -143,19 +155,24 @@ class LocalKernel:
         self.rhs[key], self.records[key] = cost, label
         if self.algorithm == "astar":
             self.g[key] = cost
-        heapq.heappush(self.queue, (cost + heuristic, cost, next(self.serial), key))
+        self.last_serial = next(self.serial)
+        heapq.heappush(self.queue, (cost + heuristic, cost, self.last_serial, key))
         return True
+
+    def take(self, key, cost):
+        if cost != self.rhs.get(key):
+            return None
+        label = self.records.pop(key, None)
+        if label is not None and self.algorithm != "astar":
+            self.g[key] = cost
+        return label
 
     def pop(self):
         while self.queue:
             _, cost, _, key = heapq.heappop(self.queue)
-            if cost != self.rhs[key]:
-                continue
-            if self.algorithm != "astar":
-                if self.g.get(key, math.inf) == cost:
-                    continue
-                self.g[key] = cost
-            return self.records[key]
+            label = self.take(key, cost)
+            if label is not None:
+                return label
         return None
 
 
@@ -187,6 +204,14 @@ class SegmentedPlanner:
         self.tried, self.calibrated = set(), set()
         self.front_f, self.front_b = [], []
         self.wind_guidance=None
+        self.corridor = self.first_corridor()
+        self.stats.update(dict.fromkeys(CORRIDOR_COUNTERS, 0))
+        self.use_window_hints = bool(integer_setting("ROUTE_PLAN_REVERSE_WINDOW_ORDER",1))
+        self.reverse_windows = ReverseWindows(self.start,self.end,self.departure,weather.speed)
+        self.window_order = WindowOrder(self.start, weather.speed, self.graph, weather.axes)
+        self.hint_version = 0
+        self.pending_hint = None
+        self.stats.update(window_hint_updates=0, window_hint_pops=0, window_hint_on_time_pops=0)
 
     @staticmethod
     def distance(a, b):
@@ -266,9 +291,12 @@ class SegmentedPlanner:
             return
         target = self.graph.forward_target(label.node) if hasattr(self.graph, 'forward_target') else self.end
         hint = self.heuristic(label.point, label.stamp, target) + max(0., remaining-self.distance(label.point,target))*self.weather.config.weights.alpha_distance
-        if self.kernel.offer(self._forward_key(label), label, label.cost, hint):
+        key = self._forward_key(label)
+        if self.kernel.offer(key, label, label.cost, hint):
             self.forward_at[label.node].append(label)
             self.stats["forward_labels"] += 1
+            if self.window_order.targets and self.best_cost == math.inf:
+                self.window_order.offer(key,label,self.kernel.last_serial)
 
     def _offer_b(self, label):
         point = self.graph.point(label.node)
@@ -396,8 +424,90 @@ class SegmentedPlanner:
                 head = self.graph.backward_head(label.node) if hasattr(self.graph, 'backward_head') else [self.start]
                 self._candidate([*head, *self.suffix(label)], "thirty_minute_connection")
 
+    def first_corridor(self):
+        """Alternate strategy-ranked and distance-ranked arrivals on the same timed graph.
+
+        Each bounded queue settles one arrival per node independently. Only
+        geometry leaves these queues; the validator scores it at the actual
+        passage times. The main search retains alternate arrival-time labels.
+        """
+        label_limit = integer_setting("ROUTE_PLAN_MAX_TEMPORAL_LABELS", DEFAULT_MAX_TEMPORAL_LABELS)
+        capacity = min(4096, label_limit // 2) if label_limit else 4096
+        if capacity == 0:
+            return
+        first = Forward(self.graph.start, self.start, self.departure, 0., 0.)
+        active = deque()
+        for by_distance in (False, True):
+            kernel = LocalKernel(self.algorithm)
+            kernel.offer(first.node, first, 0., 0.)
+            active.append((by_distance, kernel, set()))
+        distance_limit = self.weather.request.max_route_distance_km
+        while active:
+            checkpoint()
+            branch = active.popleft()
+            by_distance, kernel, settled = branch
+            if math.isfinite(self.best_cost) and (by_distance or self.weather.request.stop_on_first_feasible):
+                continue
+            label = kernel.pop()
+            if label is None:
+                continue
+            if label.node == self.graph.goal:
+                self.stats["corridor_candidates"] += 1
+                if by_distance:
+                    self.stats["distance_corridor_candidates"] += 1
+                self._candidate(self.prefix(label), "distance_corridor" if by_distance else "timed_corridor")
+                continue
+            settled.add(label.node)
+            self.stats["corridor_expanded"] += 1
+            if by_distance:
+                self.stats["distance_corridor_expanded"] += 1
+            for node in self.graph.neighbours(label.node):
+                # Keep processing already-discovered arrivals (including a
+                # queued goal) when this branch's allocation is full.
+                if node in settled or (len(kernel.rhs) >= capacity and node not in kernel.rhs):
+                    continue
+                end = self.graph.point(node)
+                edge = self.weather.edge(label.point, end)
+                remaining = self.forward_bound(node, end)
+                distance = label.distance + edge.distance_km
+                if distance_limit is not None and distance + remaining > distance_limit + 1e-8:
+                    continue
+                arrival = label.stamp + edge.duration
+                if arrival + remaining * 1000 / self.weather.speed > self.finish + 1e-6:
+                    continue
+                if not edge.allowed(label.stamp):
+                    continue
+                cost = distance if by_distance else label.cost + self.weather.cost(edge, label.stamp)
+                if cost >= kernel.rhs.get(node, math.inf):
+                    continue
+                hint = remaining
+                if not by_distance:
+                    target = self.graph.forward_target(node) if hasattr(self.graph, "forward_target") else self.end
+                    hint = self.heuristic(end, arrival, target)
+                kernel.offer(node, Forward(node, end, arrival, cost, distance, label), cost, hint)
+            active.append(branch)
+            yield
+
     def expand_forward(self):
-        label = self.kernel.pop()
+        if self.corridor is not None:
+            if next(self.corridor, False) is False:
+                self.corridor = None
+        label = None
+        count = self.stats["forward_expanded"]
+        if self.use_window_hints and count >= 128 and count % 4 == 0 and self.best_cost == math.inf:
+            update = self.pending_hint or self.reverse_windows.update()
+            if update:
+                revision, targets = update
+                self.window_order.replace(targets,self.kernel)
+                self.hint_version = revision
+                self.pending_hint = None
+                self.stats["window_hint_updates"] += 1
+            label,on_time = self.window_order.pop(self.kernel)
+            if label is not None:
+                self.stats["window_hint_pops"] += 1
+                self.stats["window_hint_on_time_pops"] += int(on_time)
+        if label is None:
+            label = self.kernel.pop()
         if label is None:
             return False
         self.stats["forward_expanded"] += 1
@@ -447,6 +557,8 @@ class SegmentedPlanner:
         self.front_b.append(label)
         self.front_b = self.front_b[-32:]
         point = self.graph.point(label.node)
+        if self.use_window_hints and self.stats["backward_expanded"] % 8 == 0:
+            self.reverse_windows.observe(label,point)
         self.track_expansion("backward", point)
         self.weather.read_region(point, (label.window.start + label.window.end) / 2)
         for forward in self.forward_at.get(label.node, ()):
@@ -477,6 +589,15 @@ class SegmentedPlanner:
         if not force and now - self.last_progress < 1.:
             return
         self.last_progress = now
+        if getattr(self.weather.request, "optimize_during_display", False):
+            # The page draws only certified routes. Reconstructing both sets of
+            # prefix/suffix polylines and serialising every frame time is unnecessary.
+            counts = {key:self.stats[key] for key in FIRST_SEARCH_COUNTERS if key in self.stats}
+            counts.update(expanded_nodes=self.expanded, elapsed_seconds=now-self.began,
+                          arrival_labels=self.stats["forward_labels"]+self.stats["backward_labels"],
+                          weather={"full_field_load_seconds":self.weather.stats["full_field_load_seconds"]})
+            search_progress({"model":MODEL, "forward":[], "backward":[], "statistics":counts})
+            return
         def representatives(labels, side):
             result, seen = [], set()
             ordered = sorted(labels, key=lambda item: (self.distance(item.point if side == "forward" else self.graph.point(item.node),
@@ -521,9 +642,12 @@ class SegmentedPlanner:
         began=time.monotonic()
         for generator in getattr(self,'joins',()):
             generator.close()
+        if self.corridor is not None:
+            self.corridor.close()
+            self.corridor = None
         for name in ('forward_at','backward_at','reverse_coverage','reverse_queue','alternative_queue',
                      'front_f','front_b','tried','calibrated','labels','buckets','f_times','b_windows',
-                     'joins','pending','joined','ids','delta','candidates','calibration_scores'):
+                     'joins','pending','covered','ids','delta','candidates','calibration_scores'):
             value=getattr(self,name,None)
             if value is not None: value.clear()
         kernel=getattr(self,'kernel',None)
@@ -539,6 +663,13 @@ class SegmentedPlanner:
         self.weather.edges.clear()
         self.weather.vectors.clear()
         self.wind_guidance=None
+        self.window_order.queue.clear()
+        self.window_order.distances.clear()
+        self.window_order.offered.clear()
+        self.window_order.visited.clear()
+        self.window_order.targets=()
+        self.pending_hint=None
+        self.reverse_windows.slots.clear()
         self.future=None
         self.accept=None
         self.stats['search_state_release_seconds']=time.monotonic()-began

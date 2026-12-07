@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from functools import cached_property
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +46,10 @@ class ForecastDataset:
     source: str = "wrf"
     io_stats: object = None
     source_hashes: tuple = ()
+
+    @cached_property
+    def frame_stamps(self):
+        return tuple(stamp for stamp, _ in self.frames)
 
     @property
     def time_model(self):
@@ -186,7 +191,7 @@ def get_dataset(identifier: str) -> ForecastDataset:
 
 def bracket(dataset: ForecastDataset, stamp: float):
     """Use the preceding native frame; only legacy/GFS can blend hourly U/V."""
-    times = [item[0] for item in dataset.frames]
+    times = dataset.frame_stamps
     if not times or stamp < times[0] or stamp > times[-1]:
         return None
     stamp = frame_time(stamp)

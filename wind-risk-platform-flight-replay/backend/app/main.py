@@ -19,7 +19,7 @@ from .flight_replay import evaluate_flight
 from .wrf_timeline import get_dataset, wind_frame, wind_frame_arrays
 from . import wind_frames
 from . import wind_warmup
-from .weather_revision import forecast_revision
+from .weather_revision import forecast_revision, planning_revision_check
 from .route_context import geometry_route
 from . import gfs_provider
 from .temporal_plan_service import compute_temporal_plan, is_temporal, prepare_temporal_request
@@ -35,7 +35,7 @@ from .qgc_waypoints import (
 )
 from . import map_tiles
 
-EXPORT_DIR = Path("data/exported_routes")
+EXPORT_DIR = Path(os.getenv("ROUTE_EXPORT_DIR", "data/exported_routes"))
 EXPORT_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -204,7 +204,7 @@ def delete_export_files_for_route(route_id: str) -> None:
                 pass
 
 
-def export_route_to_json(record: RouteRecord, route_id: str | None = None):
+def export_route_to_json(record: RouteRecord, route_id: str | None = None, *, destination: Path | None = None):
     def _parse_level_agl(level: str | None) -> float | None:
         if not level:
             return None
@@ -261,7 +261,7 @@ def export_route_to_json(record: RouteRecord, route_id: str | None = None):
         })
 
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    file_path = _unique_export_path(record.name, timestamp)
+    file_path = destination or _unique_export_path(record.name, timestamp)
     waypoint_file_path = file_path.with_suffix(".waypoints")
     if record.v3:
         # Planning-only fixed-MSL waypoints. Do not invent takeoff/landing
@@ -359,6 +359,9 @@ from .wind_shear import (
 )
 
 app = FastAPI(title="UAV Low-altitude Wind Risk API", version="0.1.0")
+if os.getenv("PLATFORM_NODE_TOKEN"):
+    from .platform_node import router as node_router
+    app.include_router(node_router)
 route_jobs = RouteJobManager(workers=max(1, _int_env("ROUTE_PLAN_WORKERS", 1)),
                              capacity=max(1, _int_env("ROUTE_PLAN_QUEUE_CAPACITY", 8)),
                              timeout_seconds=max(1, _int_env("ROUTE_PLAN_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)),
@@ -913,10 +916,12 @@ def health(source: str | None = None):
 
 
 @app.get("/api/map-tiles/{z}/{x}/{y}.png", include_in_schema=False)
-def map_tile(z: int, x: int, y: int):
+async def map_tile(z: int, x: int, y: int, request: Request):
     """Proxy and cache WGS84-compatible OSM tiles for restricted client networks."""
     try:
-        tile_path, _ = map_tiles.get_cached_tile(z, x, y)
+        tile_path = await map_tiles.display_tile(z, x, y, request.is_disconnected)
+        if tile_path is None:
+            return Response(status_code=499)
     except map_tiles.TileCoordinateError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except map_tiles.TileDownloadError as exc:
@@ -1464,22 +1469,9 @@ def create_recommendation_job(request: RecommendationJobRequest):
             paths=[wrf_cache_provider.cache_dir()/row['path'] for row in wrf_cache_provider.records_for_cycle(dataset.cycle)]
         else:
             paths=[row.path for row in gfs_provider.discover_files() if row.cycle==dataset.cycle]
-        def revisions():
-            try:
-                files=[(str(p),p.stat().st_mtime_ns,p.stat().st_size) for p in paths]
-                directories=sorted({p.parent for p in paths})
-                published=[(str(folder),tuple(sorted(p.name for p in folder.glob('*.npz' if dataset.source=='wrf' else '*.grib2')))) for folder in directories]
-                if dataset.source=='wrf' and paths:
-                    batches=tuple(sorted(folder.name for folder in wrf_cache_provider.cache_dir().iterdir()
-                        if folder.is_dir() and folder.name.isdigit() and len(folder.name)==10))
-                elif paths:
-                    batches=tuple(sorted((str(row.path),row.cycle) for row in gfs_provider.discover_files()))
-                else: batches=()
-                return files,published,batches
-            except OSError: return None
-        original=revisions()
+        check = planning_revision_check(dataset.source, paths)
         return planning_clients.submit(token,recommendation_jobs,lambda:recommendation_jobs.submit_workflow(
-            request,dataset,monotonic()-began,revision_check=lambda:revisions()==original))
+            request,dataset,monotonic()-began,revision_check=check))
     except PlanningSuperseded as exc:
         raise HTTPException(status_code=409,detail=str(exc)) from exc
     except PlanningQueueFull as exc:
@@ -1677,8 +1669,15 @@ def route_decision(request: RouteDecisionRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def check_history_writer():
+    state=os.getenv("PLATFORM_STATE_DIR")
+    if os.getenv("PLATFORM_NODE_ROLE")=="local" and state and (Path(state)/"enabled").exists():
+        raise HTTPException(409,"请通过平台前端或本机网关保存历史航线")
+
+
 @app.post("/api/routes", status_code=201)
 def create_route(record: RouteRecord):
+    check_history_writer()
     try:
         v3_service.validate_record(record)
     except ValueError as exc:
@@ -1777,6 +1776,7 @@ def route(route_id: str):
 
 @app.put("/api/routes/{route_id}")
 def update_route(route_id: str, record: RouteRecord):
+    check_history_writer()
     try:
         v3_service.validate_record(record)
     except ValueError as exc:
@@ -1795,6 +1795,7 @@ def update_route(route_id: str, record: RouteRecord):
 
 @app.delete("/api/routes/{route_id}", status_code=204)
 def delete_route(route_id: str):
+    check_history_writer()
     if not route_storage.delete_route(route_id):
         raise HTTPException(status_code=404, detail="未找到该航线记录")
     delete_export_files_for_route(route_id)
@@ -1825,6 +1826,7 @@ def get_exported_waypoint(file_name: str):
 
 @app.put("/api/exported-routes/{file_name}/rename")
 def rename_exported_route(file_name: str, request: ExportedRouteRenameRequest):
+    check_history_writer()
     file_path = _exported_route_path(file_name)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="文件不存在")
@@ -1856,6 +1858,7 @@ def rename_exported_route(file_name: str, request: ExportedRouteRenameRequest):
 
 @app.delete("/api/exported-routes/{file_name}", status_code=204)
 def delete_exported_route(file_name: str):
+    check_history_writer()
     file_path = _exported_route_path(file_name)
     if file_path.exists():
         route_id = _export_route_payload_route_id(file_path)

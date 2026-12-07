@@ -1,13 +1,16 @@
 <script setup>
 import WorkspaceIcon from './WorkspaceIcon.vue'
-defineProps({ side: String, title: String, width: Number, visible: Boolean, compact: Boolean })
+defineProps({ side: String, title: String, headingIcon: String, width: Number, visible: Boolean, compact: Boolean })
 defineEmits(['toggle'])
 </script>
 
 <template>
   <aside v-show="visible" class="panel workspace-panel" :class="side === 'left' ? 'control-panel' : 'analysis-panel'"
     :id="`workspace-panel-${side}`" :style="{ width: `${width}px` }" :aria-label="title">
-    <div class="panel-heading"><span class="panel-heading-icon"><WorkspaceIcon :name="side === 'left' ? 'planning' : 'decision'" /></span><h1>{{ title }}</h1><span class="panel-heading-detail" aria-hidden="true"><i></i><i></i><i></i></span></div>
+    <div class="panel-heading">
+      <span class="panel-heading-icon"><WorkspaceIcon :name="headingIcon || (side === 'left' ? 'planning' : 'decision')" /></span>
+      <h2>{{ title }}</h2>
+    </div>
     <slot />
   </aside>
   <button class="panel-toggle" :class="[side, { 'is-open': visible }]"

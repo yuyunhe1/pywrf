@@ -98,6 +98,8 @@ WIND_MAP_LEVELS = [
 
 def requested_variables_and_levels(args):
     """Return the NOMADS selection for validation or lightweight map display."""
+    if getattr(args, "latest_complete", False):
+        return WIND_CHECK_VARS, ["surface", *WIND_MAP_LEVELS, *[f"{h}_mb" for h in WIND_CHECK_PRESSURE_LEVELS_HPA if h >= 150]]
     if getattr(args, "wind_map_only", False):
         return WIND_MAP_VARS, WIND_MAP_LEVELS
     return WIND_CHECK_VARS, WIND_CHECK_LEVELS
@@ -458,7 +460,72 @@ def update_counts(result, counts):
         counts["failed"] += 1
 
 
+def latest_complete_cycle(args, now):
+    for cycle in build_cycles(now, 8):
+        key = f"gfs.{cycle:%Y%m%d}/{cycle:%H}/atmos/gfs.t{cycle:%H}z.pgrb2.0p25.f{args.end_fhour:03d}.idx"
+        url = "https://noaa-gfs-bdp-pds.s3.amazonaws.com/" + key
+        try:
+            with urllib.request.urlopen(url, timeout=min(args.timeout, 30)) as response:
+                first = response.readline(512)
+            if f"d={cycle:%Y%m%d%H}:".encode() in first:
+                return cycle
+            raise ValueError("Unexpected NOAA index: " + key)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    raise RuntimeError("No complete hourly GFS cycle was found")
+
+
+def prune_managed_cycles(root, now):
+    cutoff = now - timedelta(days=7)
+    for folder in root.iterdir():
+        if not re.fullmatch(r"[0-9]{10}", folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        marker = folder / ".v2-hourly"
+        if (folder.resolve().parent == root.resolve() and marker.is_file()
+                and marker.read_text() == folder.name and parse_utc_hour(folder.name) < cutoff):
+            shutil.rmtree(folder)
+            print(f"[RETENTION] {folder.name}", flush=True)
+
+
+def sync_complete_cycle(args):
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+    root = Path(args.output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    now = parse_now(args)
+    prune_managed_cycles(root, datetime.now(timezone.utc))
+    cycle = latest_complete_cycle(args, now)
+    name = cycle.strftime("%Y%m%d%H")
+    folder = root / name
+    if not (folder / ".v2-hourly").is_file():
+        # Stage outside the indexed tree, on the same volume for atomic publication.
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix=".gfs-download-") as staging:
+            local = argparse.Namespace(**vars(args))
+            local.output_dir = staging
+            local.fallback_previous_cycle = False
+            def fetch(hour):
+                if sync_target(local, cycle, hour, source_mode="preferred") != "downloaded_preferred":
+                    raise RuntimeError(f"{name} F{hour:03d} unavailable")
+            with ThreadPoolExecutor(max_workers=3) as workers:
+                list(workers.map(fetch, range(args.start_fhour, args.end_fhour + 1)))
+            payload = Path(staging) / "batch"
+            payload.mkdir()
+            for file in Path(staging).iterdir():
+                if file.is_file():
+                    file.rename(payload / file.name)
+            (payload / ".v2-hourly").write_text(name)
+            try:
+                payload.rename(folder)
+            except OSError:
+                if not (folder / ".v2-hourly").is_file():
+                    raise
+    print(f"[READY] {name} F{args.start_fhour:03d}-F{args.end_fhour:03d}", flush=True)
+
+
 def sync_once(args):
+    if getattr(args, "latest_complete", False):
+        return sync_complete_cycle(args)
     anchor_dt = parse_now(args)
     cycles = build_cycles(anchor_dt, args.cycle_count)
     forecast_hours = list(range(args.start_fhour, args.end_fhour + 1))
@@ -1115,6 +1182,7 @@ def build_parser():
 
     realtime = subparsers.add_parser("realtime", help="原实时同步模式")
     add_common_download_args(realtime)
+    realtime.add_argument("--latest-complete", action="store_true", help="Publish a complete hourly batch and retain seven days of managed cycles")
     realtime.set_defaults(func=run_realtime)
     realtime.add_argument("--cycle-count", type=int, default=6, help="回溯起报点个数")
     realtime.add_argument("--fallback-previous-cycle", action="store_true", default=True)

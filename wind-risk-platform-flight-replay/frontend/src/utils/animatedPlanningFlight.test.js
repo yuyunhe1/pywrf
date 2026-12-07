@@ -22,14 +22,14 @@ const wind = time => ({available:true,metadata:{dataset_id:'frozen',level,cycle:
   wind_time_model:model,wind_time_step_seconds:600},velocity:[2,0].map(value=>({
     header:{nx:2,ny:2,lo1:0,la1:1,dx:1,dy:1},data:Array(4).fill(value)}))})
 const flush = async () => { for(let i=0;i<40;i++) await Promise.resolve() }
-const setup = (options={}) => {
+const setup = () => {
   let clock=0, sequence=0, state, current=true, finishCalls=0, plays=0, animation
   const timers=new Map(), requests=[], paints=[], published=[]
   const demo=createPlanningDemoController({requestFrame:async(_id,time)=>{requests.push(time);return wind(time)},
     onChange:value=>{state=value},onComplete:()=>animation.drawn(),
     setTimer:(run,ms)=>{assert.equal(ms,2000);timers.set(++sequence,{run,at:clock+ms});return sequence},clearTimer:id=>timers.delete(id)})
   animation=createAnimatedPlanningFlight({isCurrent:()=>current,show:(value,options)=>demo.show(value,options),
-    stopPreview:()=>demo.dismiss(),publish:value=>published.push(value),play:()=>plays++,...options})
+    stopPreview:()=>demo.dismiss(),publish:value=>published.push(value),play:()=>plays++})
   animation.registerFinish(async()=>{finishCalls++})
   const ack=()=>{if(state.pendingMapKey){demo.acknowledgeMap(state.pendingMapKey);paints.push({at:clock,index:state.index,profile:state.profile})}}
   const tick=async()=>{
@@ -41,91 +41,120 @@ const setup = (options={}) => {
     clock:()=>clock,finishCalls:()=>finishCalls,plays:()=>plays,obsolete:()=>{current=false;animation.cancel()}}
 }
 
-test('departure-range drawing completion keeps comparing and accepts a better later departure',async()=>{
-  const app=setup({compareDepartureRange:true})
-  const first={...route(),mode:'departure_range',selection_revision:1,departure_start_at:at(0)}
-  const later={...route(.05,200),mode:'departure_range',selection_revision:2,departure_start_at:at(0),departure_at:at(33)}
-  later.flight_profile={...later.flight_profile,departure_at:later.departure_at}
+test('verified departure-range routes never enter the specified-time drawing or autoplay',async()=>{
+  const app=setup()
+  const result={...route(),mode:'departure_range',range_comparison_complete:true}
   try{
-    app.animation.receive(first);await flush();app.ack();await app.drain()
+    assert.equal(app.animation.receive(result),false)
+    assert.equal(await app.animation.terminal(result),null)
+    assert.equal(app.requests.length,0)
+    assert.equal(app.timers.size,0)
+    assert.equal(app.published.length,0)
     assert.equal(app.finishCalls(),0)
     assert.equal(app.plays(),0)
-    assert.ok(app.published.length)
-    assert.equal(app.animation.receive(later),true)
-    assert.equal(app.animation.receive(first),false)
-    await flush();app.ack();await app.drain()
-    assert.equal(app.finishCalls(),0)
-    await app.animation.terminal(later)
-    assert.equal(app.plays(),1)
-    assert.equal(app.published.at(-1).departure_at,at(33))
   }finally{app.demo.dispose()}
 })
 
-test('an expired range recommendation can be invalidated without replaying the old route',async()=>{
-  const app=setup({compareDepartureRange:true})
-  try{
-    app.animation.receive({...route(),mode:'departure_range',selection_revision:1,departure_start_at:at(0)})
-    await flush();app.ack()
-    app.animation.invalidate()
-    assert.equal(app.animation.hasCandidate,false)
-    await app.animation.terminal()
-    assert.equal(app.plays(),0)
-    assert.equal(app.finishCalls(),0)
-  }finally{app.demo.dispose()}
-})
-
-test('manually leaving range drawing for the chart does not stall terminal playback',async()=>{
-  const app=setup({compareDepartureRange:true})
-  const first={...route(),mode:'departure_range',selection_revision:1,departure_start_at:at(0)}
-  try{
-    app.animation.receive(first);await flush();app.ack()
-    app.animation.drawn();app.demo.dismiss()
-    await app.animation.terminal(first)
-    assert.equal(app.finishCalls(),0)
-    assert.equal(app.plays(),1)
-  }finally{app.demo.dispose()}
-})
-
-test('two-second segments coalesce improvements and redraw from the first changed leg, then freeze and replay',async()=>{
+test('each verified improvement erases the visible line and starts at departure, even with a common prefix',async()=>{
   const app=setup(), first=route(), second=route(.06,90), best=route(.05,80)
   try{
     app.animation.receive(first);await flush();app.ack()
     assert.equal(app.state().index,0)
-    app.animation.receive(second);app.animation.receive(best)
-    assert.equal(app.state().profile,first.flight_profile)
-    assert.equal(app.requests.length,1)
     await app.tick()
     assert.equal(app.clock(),2000)
     assert.equal(app.state().index,1)
-    assert.equal(app.state().profile,best.flight_profile)
-    assert.equal(app.requests.filter(time=>time===at(0)).length,1)
+    for (const revision of [second, best]) {
+      app.animation.receive(revision)
+      assert.deepEqual(app.state().points,[])
+      assert.equal(app.state().index,-1)
+      assert.equal(app.state().seconds,0)
+      assert.equal(app.state().profile,revision.flight_profile)
+      await flush();app.ack()
+      assert.equal(app.state().index,0)
+      assert.equal(app.state().mapTime,at(0))
+      assert.equal(app.finishCalls(),0)
+    }
+    assert.equal(app.requests.filter(time=>time===at(0)).length,3)
     await app.drain()
+    const finalPaints=app.paints.filter(p=>p.profile===best.flight_profile)
+    assert.deepEqual(finalPaints.map(p=>p.index),finalPaints.map((_,i)=>i))
     assert.equal(app.finishCalls(),1)
     assert.equal(app.published.length,0) // Await the server's frozen final result.
     await app.animation.terminal({...best,planning_message:'comparison complete'})
     assert.equal(app.published.length,1)
     assert.equal(app.plays(),1)
     assert.deepEqual(app.published[0].points,best.points)
-    for(let i=1;i<app.paints.length;i++) assert.ok(app.paints[i].at-app.paints[i-1].at>=2000)
+    for(let i=1;i<finalPaints.length;i++) assert.equal(finalPaints[i].at-finalPaints[i-1].at,2000)
     app.animation.receive(route(.08,70))
     assert.equal(app.plays(),1)
   }finally{app.demo.dispose()}
 })
 
-test('a newly improved frozen result redraws its changed portion before replay, without requesting a second finish',async()=>{
+test('a last-moment improvement is drawn before playback; finish is requested only once',async()=>{
   const app=setup(), first=route(), late=route(.06,70)
   try{
     app.animation.receive(first);await flush();app.ack();await app.drain()
     assert.equal(app.finishCalls(),1)
-    const complete=app.animation.terminal(late)
-    await flush();app.ack()
-    assert.equal(app.state().index,1)
+    const requests=app.requests.length
+    const done=app.animation.terminal(late)
+    assert.deepEqual(app.state().points,[])
     assert.equal(app.plays(),0)
-    await app.drain();await complete
+    await flush();app.ack();await app.drain();await done
+    assert.ok(app.requests.length>requests)
+    assert.equal(app.timers.size,0)
     assert.equal(app.finishCalls(),1)
     assert.equal(app.plays(),1)
     assert.deepEqual(app.published[0].points,late.points)
   }finally{app.demo.dispose()}
+})
+
+test('improvements between polls each display a first leg, then the final route finishes and replays', async()=>{
+  const app=setup(),first=route(),middle=route(.05,90),best=route(.06,70)
+  try {
+    app.animation.receive(best,[first,middle])
+    const done=app.animation.terminal(best)
+    assert.equal(app.published.length,0)
+    await flush();app.ack();await app.drain();await done
+    const beginnings = app.paints.filter(p=>p.index===0)
+    assert.deepEqual(beginnings.map(p=>p.profile),[first,middle,best].map(r=>r.flight_profile))
+    assert.deepEqual(beginnings.map(p=>p.at),[0,2000,4000])
+    assert.ok(app.paints.slice(2).every(p=>p.profile===best.flight_profile))
+    assert.deepEqual(app.published,[best])
+    assert.equal(app.finishCalls(),0)
+    assert.equal(app.plays(),1)
+  } finally { app.demo.dispose() }
+})
+
+test('manual cancellation can retain the server-certified best without loading a second animation',async()=>{
+  const app=setup(), first=route(), final=route(.06,70)
+  try {
+    app.animation.receive(first);await flush();app.ack()
+    const count=app.requests.length
+    app.animation.cancel({retain:true,result:final})
+    assert.equal(app.requests.length,count)
+    assert.equal(app.plays(),0)
+    assert.deepEqual(app.published,[final])
+    await app.animation.done
+  } finally { app.demo.dispose() }
+})
+
+test('late map acknowledgments and timers cannot append a superseded leg to the new line',async()=>{
+  const app=setup(), first=route(), best=route(.06,70)
+  try {
+    app.animation.receive(first);await flush();app.ack()
+    const [id,oldTimer]=[...app.timers][0]
+    app.timers.delete(id);oldTimer.run();await flush()
+    const oldKey=app.state().pendingMapKey
+    assert.ok(oldKey)
+    app.animation.receive(best);await flush()
+    assert.notEqual(app.state().pendingMapKey,oldKey)
+    app.demo.acknowledgeMap(oldKey);oldTimer.run()
+    assert.deepEqual(app.state().points,[])
+    app.ack()
+    assert.equal(app.state().index,0)
+    assert.equal(app.state().profile,best.flight_profile)
+    assert.equal(app.finishCalls(),0)
+  } finally { app.demo.dispose() }
 })
 
 test('early backend completion still displays every segment and holds the final leg for two seconds',async()=>{

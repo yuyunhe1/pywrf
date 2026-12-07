@@ -68,6 +68,12 @@ def store_dir():
         Path(__file__).resolve().parents[2] / "data" / "forecast_derived"))).resolve()
 
 
+def check_cache_space():
+    reserve=int(os.getenv("FORECAST_DISK_RESERVE_GIB","0"))
+    if reserve and shutil.disk_usage(store_dir()).free < reserve*1024**3:
+        raise OSError(f"预报派生缓存磁盘余量低于 {reserve} GiB，请清理已退役的缓存")
+
+
 class IOStats:
     def __init__(self):
         self.lock = RLock()
@@ -117,6 +123,7 @@ def snapshot_file(path, stats):
                 return pinned, digest_value
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        check_cache_space()
         temporary = root / (uuid4().hex + ".tmp")
         began, digest = perf_counter(), hashlib.sha256()
         try:
@@ -200,6 +207,7 @@ class Product:
                 return
             manifest = self.directory / "grid.json"
             if not manifest.is_file():
+                check_cache_space()
                 began = perf_counter()
                 try:
                     grid = self.decoder()

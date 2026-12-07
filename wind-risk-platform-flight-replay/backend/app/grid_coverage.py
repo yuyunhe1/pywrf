@@ -87,8 +87,8 @@ def _at(a, b, fraction):
     return tuple(x + fraction * (y - x) for x, y in zip(a, b))
 
 
-def cell_visits(points, grid, speed):
-    prepared = axes(grid)
+def cell_visits(points, grid, speed, prepared=None):
+    prepared = prepared or axes(grid)
     if any(not point_cells(grid, p, prepared) for p in points):
         raise ValueError("固定航线超出风场空间覆盖范围")
     positive, contacts = [], []
@@ -159,7 +159,7 @@ def shear_contacts(visits):
     return tuple(result)
 
 
-def boundary_contacts(points, grid, speed):
+def boundary_contacts(points, grid, speed, prepared=None):
     """Nonzero risk toll at each grid crossing, invariant to collinear splitting.
 
     Use half the smallest local cell spacing as equivalent exposure. Endpoint
@@ -167,7 +167,7 @@ def boundary_contacts(points, grid, speed):
     following a boundary uses both cells in the positive-length integral; an
     arbitrary waypoint along that boundary does not create another toll.
     """
-    prepared, result, elapsed = axes(grid), [], 0.
+    prepared, result, elapsed = prepared or axes(grid), [], 0.
     for a, b in zip(points, points[1:]):
         a, b = tuple(a[:2]), tuple(b[:2])
         duration = haversine_km(a, b) * 1000 / speed

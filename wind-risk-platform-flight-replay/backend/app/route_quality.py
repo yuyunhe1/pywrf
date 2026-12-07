@@ -57,9 +57,9 @@ def assess_route_quality(points, speed=10.):
                 reversal_indices=reversals[:12],local_spans=local[:12])
 
 
-def quality_shortcuts(points, speed=10.):
+def quality_shortcuts(points, speed=10., *, assessment=None):
     """Propose shorter geometry; caller must retime and recheck ALL edges."""
-    quality=assess_route_quality(points,speed)
+    quality=assessment if assessment is not None else assess_route_quality(points,speed)
     proposals=[]
     for index in quality['reversal_indices']:
         proposals.append(points[:index]+points[index+1:])
@@ -74,9 +74,10 @@ def simple_geometry_seed(points, speed=10.):
     points=clean_points(points)
     for _ in range(len(points)):
         checkpoint()
-        if assess_route_quality(points,speed)['acceptable']: return points
+        assessment=assess_route_quality(points,speed)
+        if assessment['acceptable']: return points
         cycles=cycle_proposals(points)
-        proposals=cycles or quality_shortcuts(points,speed)
+        proposals=cycles or quality_shortcuts(points,speed,assessment=assessment)
         if not proposals: return None
         points=proposals[0]
     return points if assess_route_quality(points,speed)['acceptable'] else None

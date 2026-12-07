@@ -10,7 +10,7 @@ export function departureRangeBounds(settings, now = Date.now()) {
 }
 
 export function departureRangeRequest(settings, start, end, now = Date.now()) {
-  const bounds = departureRangeBounds(settings, now)
+  const bounds = futureDepartureBounds(settings, now)
   const middle = settings.requiredWaypoints?.length > 2 ? settings.requiredWaypoints.slice(1, -1) : []
   const points = [start, ...middle, end].map(p => p.slice(0, 2))
   if (points.some(([lon, lat]) => !Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) >= 90)) {
@@ -22,17 +22,38 @@ export function departureRangeRequest(settings, start, end, now = Date.now()) {
 }
 
 export function recommendedRangeRequest(settings, now = Date.now()) {
-  if (!settings.enabled) throw Error('请先启用起飞时间段限制。')
   const points = settings.requiredWaypoints
   if (!points || points.length < 2) throw Error('请先自定义绘制至少两个不同的航点。')
   return departureRangeRequest(settings, points[0], points.at(-1), now)
 }
 
-// A drawing must leave edit mode before the shared planning pipeline starts.
-export async function completeRecommendationDrawing({ complete, isDrawing, purpose, recommend }) {
-  const payload = await complete()
-  if (payload && !isDrawing() && purpose === 'departure_range') await recommend()
-  return payload
+export function futureDepartureBounds(settings, now = Date.now()) {
+  const bounds = departureRangeBounds(settings, now)
+  if (Date.parse(bounds.departure_start_at) < now) throw Error('最早起飞时间已过，请选择未来的分钟。')
+  return bounds
+}
+
+// Until confirmation, the map owns the editable draft. Dismissing the prompt
+// does not finish the drawing or start a recommendation.
+export function createDepartureRangePrompt({ onChange, complete, recommend, now = Date.now }) {
+  let pending = null
+  let revision = 0
+  const cancel = () => { revision++; pending = null; onChange(null) }
+  return {
+    open(kind) { revision++; pending = kind; onChange(kind) },
+    cancel,
+    async confirm(settings) {
+      if (!pending) return
+      futureDepartureBounds(settings, now())
+      const kind = pending
+      const current = revision
+      pending = null
+      onChange(null)
+      if (kind === 'drawing' && !await complete()) return
+      if (current !== revision) return
+      return recommend({ departureStartAt: settings.departureStartAt, departureEndAt: settings.departureEndAt })
+    },
+  }
 }
 
 export const acceptsRangeRevision = (previous, next) => next?.mode === 'departure_range'

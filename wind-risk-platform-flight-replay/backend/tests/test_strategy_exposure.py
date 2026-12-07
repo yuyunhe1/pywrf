@@ -58,6 +58,45 @@ def test_wind_guidance_retains_finite_priorities_for_hazardous_and_missing_cells
     assert not weather.edge((.2,0),(.4,0)).allowed(req.departure_at.timestamp())
 
 
+def test_guidance_resumes_at_settled_cells_and_matches_spherical_reference():
+    from heapq import heappop,heappush
+    from app.route_service import haversine_km
+    from app.routing import NEIGHBOURS
+    data=dataset()
+    req=request()
+    w=LocalWeather(data,req,build_strategy_cost_config('wind_avoidance'))
+    rows,cols=range(5),range(7)
+    guide=WindGuidance(w,req.start,rows,cols)
+    target=guide.point((3,3))
+    guide.hint(target,target)
+    assert len(guide.potentials[target][0])==1
+    first=guide.hint(guide.point((0,0)),target)
+    actual=guide.potential(target)
+    # Original scalar distance and diagonal four-cell weight, independently
+    # integrated on this small grid. The four anchor seed links are unchanged.
+    costs={}
+    queue=[]
+    for row in sorted(rows,key=lambda i:abs(w.grid.lats[i]-target[1]))[:2]:
+        for col in sorted(cols,key=lambda i:abs(w.grid.lons[i]-target[0]))[:2]:
+            node=(row,col)
+            costs[node]=haversine_km(guide.point(node),target)*guide.density[node]
+            heappush(queue,(costs[node],node))
+    while queue:
+        cost,node=heappop(queue)
+        if cost!=costs[node]: continue
+        row,col=node
+        for dr,dc in NEIGHBOURS:
+            n=(row+dr,col+dc)
+            if n[0] not in rows or n[1] not in cols: continue
+            density=max(guide.density[node],guide.density[n],guide.density[row,n[1]],guide.density[n[0],col])
+            next_cost=cost+haversine_km(guide.point(node),guide.point(n))*density
+            if next_cost<costs.get(n,float('inf')):
+                costs[n]=next_cost
+                heappush(queue,(next_cost,n))
+    assert first==actual[0,0]
+    assert actual==pytest.approx(costs)
+
+
 def test_calibrated_weights_share_distance_scale_and_preserve_balanced_and_v3():
     expected = {'distance_priority': (.5, 0), 'balanced': (4, 4), 'wind_avoidance': (80, 128)}
     for strategy, (risk, exposure) in expected.items():

@@ -1,9 +1,8 @@
 <script setup>
-import WorkspaceIcon from './WorkspaceIcon.vue'
-import { computed, nextTick, onMounted, ref } from 'vue'
+import DepartureRangeDialog from './DepartureRangeDialog.vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { exportForRoute, routeDistanceKm } from '../utils/routeRecords'
 import { savedRouteFromExport } from '../utils/customRouteDrawing'
-import { departureRangeBounds } from '../utils/departureRange'
 import {
   deleteExportedRoute,
   getExportedRouteUrl,
@@ -36,6 +35,7 @@ const planningStrategies = [
 ]
 
 const props = defineProps({
+  activeTab: { type: String, required: true },
   options: { type: Object, required: true },
   selection: { type: Object, required: true },
   layers: { type: Object, required: true },
@@ -77,40 +77,30 @@ const vFocus = {
 }
 
 const emit = defineEmits(['reload', 'clear-route', 'pick-start', 'pick-end', 'plan-route', 'cancel-plan', 'save-route', 'load-routes', 'delete-route', 'focus-area', 'import-route-file', 'draw-custom-route', 'recommend-range', 'export-route', 'notice', 'recommend-detour', 'detour-segment', 'detour-limit', 'cancel-recommendation'])
-const controlTabs = [
-  { id: 'weather', label: '风场预测可视化' },
-  { id: 'specified', label: '指定时间规划航线' },
-  { id: 'recommended', label: '推荐最佳起飞时间' },
-  { id: 'history', label: '历史航线回放' },
-  { id: 'settings', label: '参数配置' },
-]
-const activeTab = ref('weather')
-const tabListRef = ref()
+const settingsOpen = defineModel('settingsOpen', { type: Boolean, default: false })
+const editingDeparture = ref(false)
+function chooseDepartureMode(event) {
+  if (event.target.value === 'now') props.planner.departureMode = 'now'
+  else {
+    event.target.value = props.planner.departureMode
+    editingDeparture.value = true
+  }
+}
+function confirmDeparture(value) {
+  props.planner.departureAt = value
+  props.planner.departureMode = 'scheduled'
+  editingDeparture.value = false
+}
 const panelContentRef = ref()
 const tabScrollPositions = new Map()
-const selectTab = async (id, focus = false) => {
-  tabScrollPositions.set(activeTab.value, panelContentRef.value?.scrollTop || 0)
-  activeTab.value = id
+watch(() => props.activeTab, async (id, previous) => {
+  const panel = panelContentRef.value
+  if (panel?.getClientRects().length) tabScrollPositions.set(previous, panel.scrollTop)
   await nextTick()
-  if (activeTab.value !== id) return
-  if (panelContentRef.value) panelContentRef.value.scrollTop = tabScrollPositions.get(id) || 0
-  if (focus) tabListRef.value?.querySelector(`#control-tab-${id}`)?.focus()
-}
-const navigateTabs = (event, index) => {
-  const offsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -2, ArrowDown: 2 }
-  if (!(event.key in offsets) && event.key !== 'Home' && event.key !== 'End') return
-  event.preventDefault()
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? controlTabs.length - 1
-    : (index + offsets[event.key] + controlTabs.length) % controlTabs.length
-  selectTab(controlTabs[next].id, true)
-}
+  if (props.activeTab === id && panel) panel.scrollTop = tabScrollPositions.get(id) || 0
+})
 const specifiedPlanning = computed(() => props.planner.planning && props.planningEntry !== 'recommended')
 const rangePlanning = computed(() => props.planner.planning && props.planningEntry === 'recommended')
-const rangeBoundsError = computed(() => {
-  if (!props.recommendationRange.enabled) return ''
-  try { departureRangeBounds(props.recommendationRange); return '' } catch (reason) { return reason.message }
-})
-
 const handleAreaChange = (kind, value) => {
   emit('focus-area', { kind, value })
 }
@@ -418,12 +408,6 @@ defineExpose({ refreshJsonDialog })
     </el-table>
   </el-dialog>
   <div class="panel-body control-body" :inert="drawingSaving" :aria-busy="drawingSaving">
-    <div ref="tabListRef" class="control-tabs" role="tablist" aria-label="规划与航线功能">
-      <button v-for="(tab, index) in controlTabs" :key="tab.id" :id="`control-tab-${tab.id}`" type="button"
-        role="tab" :class="{ active: activeTab === tab.id }" :aria-selected="activeTab === tab.id"
-        :aria-controls="`control-tabpanel-${tab.id}`" :tabindex="activeTab === tab.id ? 0 : -1"
-        @click="selectTab(tab.id)" @keydown="navigateTabs($event, index)"><WorkspaceIcon :name="tab.id" /><span>{{ tab.label }}</span></button>
-    </div>
     <div ref="panelContentRef" class="panel-content">
       <div v-show="activeTab === 'weather'" id="control-tabpanel-weather" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-weather" tabindex="0">
       <!-- 1. 数据选择 -->
@@ -468,12 +452,10 @@ defineExpose({ refreshJsonDialog })
           <button type="button" :class="{ active: layers.heatmap }"
             @click="layers.heatmap = true; layers.velocity = false">风速热力图</button>
         </div>
-        <div v-if="layers.heatmap" style="margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: rgba(0, 0, 0, 0.2); border-radius: 4px; border: 1px solid rgba(0, 243, 255, 0.1);">
-          <span style="color: #00f3ff; font-size: 12px;">水平风切变区域高亮</span>
-          <div class="cyber-switch" :class="{ 'is-active': layers.mutation }" @click="layers.mutation = !layers.mutation">
-            <div class="switch-handle"></div>
-          </div>
-        </div>
+        <button v-if="layers.heatmap" type="button" class="layer-toggle" role="switch"
+          :aria-checked="layers.mutation" @click="layers.mutation = !layers.mutation">
+          <span>水平风切变区域高亮</span><span class="layer-toggle-track" aria-hidden="true"></span>
+        </button>
         <button class="secondary"
           :disabled="loading || !selection.source || !selection.level || !selection.validTime || !options.valid_times.length"
           @click="$emit('reload')" style="margin-top: 8px;">{{ loading ? '加载中...' : '加载风场' }}</button>
@@ -516,37 +498,35 @@ defineExpose({ refreshJsonDialog })
         <div class="section-heading"><h2>指定时间规划航线</h2><button class="text-button danger-text" @click="$emit('clear-route')">清除航线</button></div>
         <label>航线名称<input v-model="planner.name" type="text" maxlength="120" placeholder="请输入航线名称" /></label>
         <label>起点<div class="input-group"><input v-model="planner.startText" type="text" placeholder="经度, 纬度" />
-          <button class="ghost" :class="{ 'active-pick': picking === 'start' }" @click="$emit('pick-start')">{{ picking === 'start' ? '选点中' : '选点' }}</button></div></label>
+          <button type="button" class="primary pick-endpoint" :aria-pressed="picking === 'start'"
+            @click="$emit('pick-start')">{{ picking === 'start' ? '选点中' : '选起点' }}</button></div></label>
         <label>终点<div class="input-group"><input v-model="planner.endText" type="text" placeholder="经度, 纬度" />
-          <button class="ghost" :class="{ 'active-pick': picking === 'end' }" @click="$emit('pick-end')">{{ picking === 'end' ? '选点中' : '选点' }}</button></div></label>
-        <label>起飞时间（北京时间）<select v-model="planner.departureMode" aria-label="规划起飞方式">
+          <button type="button" class="primary pick-endpoint" :aria-pressed="picking === 'end'"
+            @click="$emit('pick-end')">{{ picking === 'end' ? '选点中' : '选终点' }}</button></div></label>
+        <label>起飞时间（北京时间）<select :value="planner.departureMode" aria-label="规划起飞方式" @change="chooseDepartureMode">
           <option value="now">现在起飞</option><option value="scheduled">选择未来起飞时间</option>
         </select></label>
-        <input v-if="planner.departureMode === 'scheduled'" v-model="planner.departureAt" aria-label="规划起飞时间（北京时间）" type="datetime-local" step="60" />
+        <button v-if="planner.departureMode === 'scheduled'" type="button" class="secondary" aria-label="修改规划起飞时间（北京时间）" @click="editingDeparture = true">{{ planner.departureAt.replace('T',' ') || '选择起飞时间' }}</button>
+        <DepartureRangeDialog v-if="editingDeparture" single :options="options" :selection="selection"
+          :previous="{ departureStartAt:planner.departureAt }" @cancel="editingDeparture = false" @confirm="confirmDeparture" />
         <label>规划策略<el-select v-model="planner.strategy" class="glass-select" popper-class="glass-select-popper">
           <el-option v-for="item in planningStrategies" :key="item.value" :label="item.label" :value="item.value" />
         </el-select></label>
         <button v-if="!specifiedPlanning" class="primary" :disabled="loading || savingRoute || !planner.startText || !planner.endText" @click="$emit('plan-route', {forceReplan:Boolean(planningStatus?.cache_hit)})">{{ planningStatus?.cache_hit ? '重新优化航线' : '规划航线' }}</button>
-        <button v-else class="secondary" @click="$emit('cancel-plan')">停止当前规划</button>
+        <button v-else class="secondary" :disabled="planningStatus?.stopping" @click="$emit('cancel-plan')">{{ planningStatus?.stopping ? '正在停止规划…' : '停止当前规划' }}</button>
       </section>
       </div>
 
       <div v-show="activeTab === 'recommended'" id="control-tabpanel-recommended" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-recommended" tabindex="0">
       <section class="route-recommendation-section">
         <h2>推荐最佳起飞时间</h2>
-        <label class="recommendation-range-toggle"><input v-model="recommendationRange.enabled" type="checkbox" :disabled="drawingActive" aria-label="启用起飞时间段限制" />起飞时间段限制</label>
-        <template v-if="recommendationRange.enabled">
-          <label>最早起飞（北京时间）<input v-model="recommendationRange.departureStartAt" :disabled="drawingActive" aria-label="起飞时间段开始（北京时间）" type="datetime-local" step="60" /></label>
-          <label>最晚起飞（北京时间）<input v-model="recommendationRange.departureEndAt" :disabled="drawingActive" aria-label="起飞时间段结束（北京时间）" type="datetime-local" step="60" /></label>
-          <p v-if="rangeBoundsError" class="save-error" role="alert">{{ rangeBoundsError }}</p>
-        </template>
-        <button class="primary" :disabled="drawingSaving || drawingActive || Boolean(rangeBoundsError)" @click="$emit('draw-custom-route')">自定义绘制航线</button>
-        <template v-if="recommendationRange.enabled && recommendationRange.requiredWaypoints.length && !drawingActive">
+        <button class="primary" :disabled="drawingSaving || drawingActive" @click="$emit('draw-custom-route')">自定义绘制航线</button>
+        <template v-if="recommendationRange.requiredWaypoints.length && !drawingActive">
           <p>{{ recommendationRange.name }} · {{ recommendationRange.requiredWaypoints.length }} 个必经航点</p>
-          <button v-if="!rangePlanning" class="primary" :disabled="Boolean(rangeBoundsError) || savingRoute" @click="$emit('recommend-range')">重新推荐起飞时间与航线</button>
+          <button v-if="!rangePlanning" class="primary" :disabled="savingRoute" @click="$emit('recommend-range')">选择时间段并重新推荐</button>
           <button v-else class="secondary" @click="$emit('cancel-plan')">停止推荐，保留已确认航线</button>
         </template>
-        <template v-if="recommendationBaseline && !drawingActive && !recommendationRange.enabled">
+        <template v-if="recommendationBaseline && !drawingActive && !rangePlanning">
           <p>{{ recommendationBaseline.name }} · {{ recommendationBaseline.points.length }} 个固定航点</p>
           <label>绕行航段（相邻航点）
             <select :value="detourSegment" aria-label="绕行航段" @change="$emit('detour-segment', Number($event.target.value))">
@@ -587,7 +567,9 @@ defineExpose({ refreshJsonDialog })
       </section>
       </div>
 
-      <div v-show="activeTab === 'settings'" id="control-tabpanel-settings" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-settings" tabindex="0">
+      <el-dialog v-model="settingsOpen" append-to-body class="glass-dialog settings-dialog"
+        title="参数配置" width="min(470px, calc(100vw - 24px))">
+      <div class="workspace settings-content">
       <section class="flight-settings-section">
         <h2>飞行参数</h2>
         <label v-if="nativeLevel || planner.algorithm === 'wrf_v3'">固定空速 (m/s)<input value="10" type="number" disabled /></label>
@@ -624,6 +606,7 @@ defineExpose({ refreshJsonDialog })
         </div>
       </section>
       </div>
+      </el-dialog>
     </div>
     <footer v-if="!drawingActive && (activeTab === 'specified' || planner.planning)" class="planning-actions">
       <div v-if="planningStatus?.label" class="planning-progress" role="status">
@@ -647,6 +630,4 @@ defineExpose({ refreshJsonDialog })
 </template>
 
 <style scoped>
-.recommendation-range-toggle { display:flex; align-items:center; gap:8px; min-height:36px; color:#fff; }
-.recommendation-range-toggle input { width:18px; height:18px; margin:0; accent-color:#35bdde; }
 </style>

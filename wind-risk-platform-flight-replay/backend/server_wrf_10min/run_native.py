@@ -49,6 +49,17 @@ def choose_available_cycle(args):
             if not legacy.download(legacy.build_gfs_url(cycle,args.forecast_hours,args.gfs_vars,args.gfs_levels),
                 tail,1,min(args.timeout,90),args.min_bytes):
                 print('[NATIVE] forecast tail not published; try previous cycle',flush=True);continue
+        analysis=legacy.gdex_style_path(args.gfs_dir,cycle,0)
+        if (args.gfs_vars==legacy.DEFAULT_WPS_VARS and args.gfs_levels==legacy.DEFAULT_WPS_LEVELS
+                and not legacy.is_valid_file(analysis,args.min_bytes)):
+            if not legacy.download(legacy.build_gfs_url(cycle,0,args.gfs_vars,args.gfs_levels),
+                                   analysis,1,min(args.timeout,65),args.min_bytes):
+                from gpu_forcing import recover_analysis
+                try:
+                    recover_analysis(cycle,analysis,args.gfs_levels)
+                    print('[GPU] recovered f000 from the NOAA GFS mirror',flush=True)
+                except (OSError,ValueError,subprocess.CalledProcessError) as exc:
+                    print('[GPU] GFS mirror unavailable: '+str(exc),flush=True)
         try:legacy.download_wrf_forcing(cycle,args)
         except SystemExit as exc:
             print('[NATIVE] incomplete forcing, try previous cycle: '+str(exc),flush=True);continue
@@ -96,6 +107,13 @@ def index_payload(records,args,legacy_view=False):
 
 def publish(cycle,raw,args):
     label=cycle.strftime('%Y%m%d%H')
+    receipt=next(iter(raw.values())).parent/'gpu_run.json'
+    provenance={}
+    if receipt.is_file():
+        info=json.loads(receipt.read_text())
+        if info['cycle']!=cycle.isoformat() or info['native_frames']!=len(raw):
+            raise ValueError('GPU receipt and output lineage differ')
+        provenance={k:info[k] for k in ('engine','blh_source')}
     stage=args.cache_dir/('.staging-'+uuid4().hex);stage.mkdir(parents=True)
     from copy import copy
     export_args=copy(args);export_args.cache_dir=stage
@@ -112,7 +130,8 @@ def publish(cycle,raw,args):
             records.append(dict(cycle=legacy.format_utc(cycle),cycle_bj=legacy.format_bj(cycle),
                 forecast_hour=minute/60,forecast_minutes=minute,valid_time=legacy.format_utc(record.valid_time),
                 valid_time_bj=legacy.format_bj(record.valid_time),path=record.relative_path,bbox=record.bbox,
-                size_bytes=p.stat().st_size,sha256=file_digest(p),wind_time_model=NATIVE_MODEL,output_interval_seconds=600))
+                size_bytes=p.stat().st_size,sha256=file_digest(p),wind_time_model=NATIVE_MODEL,output_interval_seconds=600,
+                **provenance))
         if {r['forecast_minutes'] for r in records}!=expected_minutes(args.forecast_hours):raise ValueError('Native NPZ batch incomplete')
         destination=args.cache_dir/label
         if destination.exists():
@@ -160,7 +179,7 @@ def cleanup(args):
     legacy.cleanup_old_products(old)
     cutoff=(datetime.now(timezone.utc)-timedelta(days=args.keep_days)).strftime('%Y%m%d')
     if args.keep_days<=0:return
-    for root in (args.wrfout_dir,args.cache_dir):
+    for root in (args.wrfout_dir,args.cache_dir,args.base_dir/'operations/gpu_wrf_runs'):
         root=root.resolve()
         for path in root.iterdir() if root.exists() else []:
             if path.is_dir() and not path.is_symlink() and re.fullmatch(r'\d{10}',path.name) and path.name[:8]<cutoff:
@@ -190,17 +209,13 @@ def once(args):
         raw=validate_raw(destination,cycle,args.forecast_hours)
     else:
         stage=args.wrfout_dir/('.staging-'+label+'-'+uuid4().hex);stage.mkdir(parents=True)
-        legacy.prepare_namelist(args)
-        env={**os.environ,'WRF_START_DATE':cycle.strftime('%Y-%m-%d_%H:%M:%S'),
-            'GFS_CYCLE_TIME':cycle.strftime('%Y-%m-%d_%H:%M:%S'),'WRF_FORECAST_HOURS':str(args.forecast_hours),
-            'WRF_GFS_INTERVAL_HOURS':str(args.gfs_interval_hours),'WRF_NUM_PROC':str(args.num_proc),
-            'REUSE_GEOGRID':'1' if args.reuse_geogrid else '0'}
-        subprocess.run([sys.executable,str(Path(__file__).with_name('native_runner.py')),'--output-dir',str(stage)],
-            cwd=str(args.base_dir),env=env,check=True)
-        raw=validate_raw(stage,cycle,args.forecast_hours)
-        for path in raw.values():shutil.move(str(path),str(stage/path.name))
-        for folder in [p for p in stage.iterdir() if p.is_dir()]:folder.rmdir()
-        os.replace(str(stage),str(destination))
+        from gpu_runner import run
+        try:
+            run(cycle,args,stage)
+            validate_raw(stage,cycle,args.forecast_hours)
+            os.replace(str(stage),str(destination))
+        finally:
+            if stage.exists():shutil.rmtree(str(stage))
         raw=validate_raw(destination,cycle,args.forecast_hours)
     publish(cycle,raw,args)
 
@@ -221,6 +236,8 @@ def parse_args():
 
 def main():
     args=parse_args()
+    from gpu_runner import configure_cpu
+    configure_cpu(args.num_proc)
     with production_lock(args.base_dir):
         while True:
             try:once(args)

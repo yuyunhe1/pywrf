@@ -15,17 +15,27 @@ def wind_preference(magnitude, along, cross, weights, thresholds):
             + weights.delta_crosswind * normalize_risk(abs(cross), 0., thresholds.max_wind_speed))
 
 
-def edge_objective(edge, departure, vector_at_cell, config):
-    """Worst simultaneous cell exposure plus a grid-scale crossing-risk toll.
-
-    Never average opposing cells into calm wind or give point contacts zero
-    soft cost. Distance and flight time remain the actual geometric values.
-    """
-    if edge.duration <= 0:
-        return 0.
+def edge_heading(edge):
     a, b = edge.points
     heading = math.atan2((b[0]-a[0])*math.cos(math.radians((a[1]+b[1])/2)), b[1]-a[1])
-    east, north = math.sin(heading), math.cos(heading)
+    return math.sin(heading), math.cos(heading)
+
+
+def exposure_terms(edge, departure):
+    """Yield time, simultaneously occupied cells, and equivalent distance in order."""
+    for begin, finish, cells in edge.spans:
+        cuts = [begin, *(t-departure for t in frame_boundaries(departure+begin, departure+finish)), finish]
+        for left, right in zip(cuts, cuts[1:]):
+            yield departure+(left+right)/2, cells, edge.distance_km * (right-left)/edge.duration
+    for contact in edge.contacts:
+        yield departure+contact.offset, contact.cells, contact.exposure_km
+
+
+def edge_objective(edge, departure, vector_at_cell, config):
+    """Integrate the worst simultaneous exposure, including zero-duration corners."""
+    if edge.duration <= 0:
+        return 0.
+    east, north = edge_heading(edge)
     def worst(stamp, cells):
         values = []
         for row, col in cells:
@@ -37,12 +47,8 @@ def edge_objective(edge, departure, vector_at_cell, config):
                                           abs(u*north-v*east), config.weights, config.thresholds))
         return max(values, default=math.inf)
     cost = edge.distance_km * config.weights.alpha_distance
-    for begin, finish, cells in edge.spans:
-        cuts = [begin, *(t-departure for t in frame_boundaries(departure+begin, departure+finish)), finish]
-        for left, right in zip(cuts, cuts[1:]):
-            cost += edge.distance_km * (right-left)/edge.duration * worst(departure+(left+right)/2, cells)
-    for contact in edge.contacts:
-        cost += contact.exposure_km * worst(departure+contact.offset, contact.cells)
+    for stamp, cells, distance in exposure_terms(edge, departure):
+        cost += distance * worst(stamp, cells)
     return cost
 
 

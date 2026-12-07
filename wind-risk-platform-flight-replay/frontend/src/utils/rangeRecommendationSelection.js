@@ -64,7 +64,7 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
     onSelect(result,card,workflow);emit()
   }
   const restoreDefault = (message) => {
-    abort();intentId=undefined;committedId=undefined;currentId=first()?.id;activeKey=undefined;activeProfile=undefined;appliedKey=undefined
+    abort();intentId=undefined;committedId=undefined;currentId=undefined;activeKey=undefined;activeProfile=undefined;appliedKey=undefined
     emit()
     if(message) onError(message)
     if(!onDefault(workflow) && first()) void select(first().id,false)
@@ -102,9 +102,11 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
       cache.delete(key)
       pendingId=undefined;pendingKey=undefined
       intentId=isCurrentRangeCard(find(previousIntent),workflow,now()) ? previousIntent : undefined
-      currentId=isCurrentRangeCard(find(previousId),workflow,now()) ? previousId : undefined;emit()
+      const previous=find(previousId)
+      currentId=isCurrentRangeCard(previous,workflow,now()) && activeKey===rangeCardProfileKey(previous) ? previousId : undefined
+      emit()
       onError(reason.message || '切换方案失败，请重试。')
-      if(!intentId && manual) restoreDefault()
+      if(!intentId && !currentId && manual) restoreDefault()
       else if(!manual) {currentId=undefined;emit()}
       return false
     }
@@ -112,6 +114,11 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
   return {
     get pinned(){return Boolean(intentId || pendingId)},
     select:id=>select(id,true),
+    selectDefault() {
+      if(this.pinned) return false
+      const card=first()
+      return card ? select(card.id,false) : false
+    },
     update(value) {
       if(disposed) return
       if(value?.mode!=='departure_range' || value.stage==='forecast_changed') {this.reset();return}
@@ -131,10 +138,7 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
         } else void select(intentId,true)
       } else if(pendingId && pendingId!==first()?.id) {
         restoreDefault()
-      } else {
-        if(!pendingId) currentId=first()?.id
-        emit()
-      }
+      } else emit()
     },
     reset() {
       abort();cache.clear();workflow=undefined;intentId=undefined;committedId=undefined;currentId=undefined;lastGroup=undefined;lastRevision=-1

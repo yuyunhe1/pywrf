@@ -31,6 +31,7 @@ class PlanningControl:
     stage_deadline: float | None = None
     progress: object = None
     finish: Event | None = None
+    first_solution_deadline: float | None = None
 
 
 _control = ContextVar("route_planning_control", default=None)
@@ -61,9 +62,9 @@ def remaining_seconds(default=600.0):
 
 
 @contextmanager
-def planning_scope(deadline: float, cancel: Event, progress=None, finish=None):
+def planning_scope(deadline: float, cancel: Event, progress=None, finish=None, first_solution_deadline=None):
     parent = current_control()
-    token = _control.set(PlanningControl(deadline, cancel, progress=progress,
+    token = _control.set(PlanningControl(deadline, cancel, progress=progress, first_solution_deadline=first_solution_deadline,
         finish=finish if finish is not None else parent.finish if parent else None))
     try:
         checkpoint()
@@ -78,7 +79,7 @@ def stage_budget(seconds: float):
     control = _control.get()
     token = None
     if control is not None:
-        token = _control.set(PlanningControl(control.deadline, control.cancel, monotonic() + seconds, control.progress, control.finish))
+        token = _control.set(PlanningControl(control.deadline, control.cancel, monotonic() + seconds, control.progress, control.finish, control.first_solution_deadline))
     try:
         checkpoint()
         yield

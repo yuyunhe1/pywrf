@@ -16,12 +16,12 @@ from .route_jobs import candidate_score
 from .route_options import (build_strategy_cost_config, describe_aircraft_model, describe_strategy,
                             normalize_aircraft_model, normalize_planning_strategy)
 from .local_weather import LocalWeather
-from .segmented_routing import SegmentedPlanner, MODEL as SEARCH_MODEL
+from .segmented_routing import FIRST_SEARCH_COUNTERS, SegmentedPlanner, MODEL as SEARCH_MODEL
 from .temporal_routing import TemporalSearchExhausted
 from .wrf_timeline import get_dataset, iso, load_dataset, load_gfs_dataset, vector_at
 from .planning_objective import CLASSIC_OBJECTIVE_MODEL as OBJECTIVE_MODEL
 from .grid_coverage import SPATIAL_RISK_MODEL
-from .route_refinement import RouteRefiner, shape_quality
+from .route_refinement import RouteRefiner, clean_points, shape_quality
 from .parallel_routing import ParallelPlanner
 from .route_quality import assess_route_quality, simple_geometry_seed, MODEL as QUALITY_MODEL
 
@@ -68,8 +68,10 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
     label = dataset.source.upper()
     began = time.monotonic()
     diagnostics = {"attempts": [], "first_feasible_seconds": None, "direct_preview_published": False}
+    validation_seconds = 0.
     limited_reason = None
     parent = current_control()
+    specified_deadline = parent.first_solution_deadline if parent else None
     quality = dict(deadline=None,started=None,rejected_candidates=0,resolved=False)
     diagnostics['route_quality'] = quality
 
@@ -85,8 +87,12 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
         message = {'searching_alternative':'检测到折返或局部盘旋，暂停绘制并额外搜索最多10秒',
                    'resolved':'已找到不含明显折返或盘旋的完整可行路线',
                    'retry_exhausted':'额外搜索10秒后，仍未确认合适的非盘旋路线'}.get(status,status)
+        if specified_deadline is not None and status == 'searching_alternative':
+            message = '检测到折返或局部盘旋，继续在指定起飞时刻的搜索时限内寻找可行航线'
+        if specified_deadline is not None and status == 'retry_exhausted':
+            message = '指定起飞时刻搜索超时，尚未确认合适的非盘旋路线'
         parent.progress({'route_quality':dict(model=QUALITY_MODEL,status=status,message=message,
-            retry_seconds=request.route_quality_extra_seconds,retry_until_monotonic=quality['deadline'],
+            retry_seconds=(quality['deadline'] - quality['started'] if quality['deadline'] is not None else request.route_quality_extra_seconds),retry_until_monotonic=quality['deadline'],
             rejected_candidates=quality['rejected_candidates'],assessment=assessment,
             departure_at=request.departure_at.isoformat())})
 
@@ -105,8 +111,15 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
     start_wind = vector_at(dataset, request.departure_at.timestamp(), *request.start)
     if start_wind is None:
         return empty("data_insufficient", f"起飞时刻的起点缺少 {label} 风场，未生成航线")
-    if math.hypot(*start_wind) >= request.thresholds.danger:
-        return empty("no_feasible_route", "起飞时刻的起点风速达到硬上限，无法起飞")
+    start_speed = math.hypot(*start_wind)
+    if start_speed >= request.thresholds.danger:
+        return {**empty("no_feasible_route", "起飞时刻的起点风速达到硬上限，无法起飞"),
+                "reason_code": "origin_wind_limit"}
+    # vector_at checks every closed cell touching the start and returns its
+    # maximum. A stricter requested peak can be ruled out before loading all frames.
+    cap = request.peak_wind_limit_mps
+    if cap is not None and (start_speed >= cap if request.peak_wind_limit_exclusive else start_speed > cap):
+        return empty('peak_cap_blocked', '起点接触网格已超过本次峰值搜索上限；不据此否定其他峰值上限或起飞时刻')
     departure = request.departure_at.timestamp()
     anchors = request.required_waypoints or [request.start, request.end]
     earliest = departure + sum(haversine_km(a, b) for a, b in zip(anchors, anchors[1:])) * 1000 / request.average_ground_speed_mps
@@ -121,13 +134,6 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
         return empty("resource_limit", str(exc))
     diagnostics["weather_loading_mode"] = weather.loading_mode
     diagnostics["full_field_load_seconds"] = weather.stats["full_field_load_seconds"]
-    if request.peak_wind_limit_mps is not None:
-        from .grid_coverage import point_cells
-        cells = point_cells(weather.grid, request.start)
-        if any(weather.vector(departure, *cell) is None for cell in cells):
-            return empty('data_insufficient', '起飞时刻的起点接触网格缺少风场数据')
-        if any(weather._danger(departure, cell) for cell in cells):
-            return empty('peak_cap_blocked', '起点接触网格已超过本次峰值搜索上限；不据此否定其他峰值上限或起飞时刻')
     if integer_setting("ROUTE_PLAN_SEARCH_FULL_DOMAIN", 1):
         grid = weather.grid
         bbox = [float(min(grid.lons)), float(min(grid.lats)), float(max(grid.lons)), float(max(grid.lats))]
@@ -169,36 +175,46 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
                 "metadata": {"source": f"{label} · 跨时刻规划", "cycle": dataset.cycle, "level": request.level,
                              "valid_time": iso(request.departure_at.timestamp()), "dataset_id": dataset.dataset_id}}
 
-    def accept(candidate):
-        nonlocal best
+    direct_points = [tuple(request.start), tuple(request.end)]
+    direct_cost = None
+
+    def verify_geometry(candidate, validation_start, points, cost, refinement, *, interim=False):
+        nonlocal best, direct_cost
         checkpoint()
-        cost = weather.route_cost(candidate["points"])
-        if not math.isfinite(cost):
-            return
-        points, cost, refinement = RouteRefiner(weather, candidate["points"], prefer_simple=request.prefer_simple_route).finish()
-        candidate = {**candidate, "points": points, "refinement": refinement, "shape_quality": shape_quality(points)}
+        quality_metrics = refinement.get("after") or shape_quality(points)
+        candidate = {**candidate, "points": points, "refinement": refinement, "shape_quality": quality_metrics}
         # A straight route is considered only AFTER a real corridor search.
         # It must improve the very same objective and pass continuous hazards.
-        direct_cost = weather.route_cost([request.start, request.end])
+        if direct_cost is None:
+            direct_cost = cost if points == direct_points else weather.route_cost(direct_points)
         if direct_cost <= cost:
             cost = direct_cost
             candidate = {**candidate, "points": [request.start, request.end], "search_phase": "searched_shortcut"}
-            candidate["shape_quality"] = shape_quality(candidate["points"])
+            if points != direct_points:
+                candidate["shape_quality"] = shape_quality(candidate["points"])
         assessment = assess_route_quality(candidate['points'],request.average_ground_speed_mps)
         candidate['display_quality'] = assessment
+        if interim and not assessment['acceptable']:
+            # The same refiner still gets to repair this geometry before a
+            # rejection, retry deadline or progress message is recorded.
+            return None
         if request.prefer_simple_route and not assessment['acceptable']:
             quality['rejected_candidates'] += 1
             quality['last_rejected'] = assessment
             if quality['started'] is None:
                 quality['started'] = time.monotonic()
-                quality['deadline'] = quality['started'] + request.route_quality_extra_seconds
+                quality['deadline'] = (specified_deadline if specified_deadline is not None
+                                       else quality['started'] + request.route_quality_extra_seconds)
                 quality_progress('searching_alternative',assessment)
             seeds=quality.setdefault('simple_seeds',[])
             if len(seeds)<3:
                 seed=simple_geometry_seed(candidate['points'],request.average_ground_speed_mps)
                 if seed and seed not in seeds: seeds.append(seed)
             return None
-        if best is not None and cost > best["objective_cost"] + 1e-9:
+        # Only scalar CPU checks of the frozen, retimed geometry can publish or
+        # establish a bound. This also resolves strategy cost near a tie.
+        cost = weather.route_cost(candidate["points"], scalar=True)
+        if not math.isfinite(cost) or best is not None and cost > best["objective_cost"] + 1e-9:
             return
         result = describe(candidate, cost)
         if request.max_route_distance_km is not None and result['distance_km'] > request.max_route_distance_km+1e-8:
@@ -210,7 +226,21 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
         if result["analysis"]["navigation_allowed"] and (best is None or candidate_score(result) < candidate_score(best)):
             best = result
             if diagnostics["first_feasible_seconds"] is None:
-                diagnostics["first_feasible_seconds"] = time.monotonic() - began
+                verified_at = time.monotonic()
+                elapsed = diagnostics["first_feasible_seconds"] = verified_at - began
+                load = diagnostics["full_field_load_seconds"]
+                validation = validation_seconds + verified_at - validation_start
+                stats = planner.diagnostics()
+                counts = {key: stats[key] for key in FIRST_SEARCH_COUNTERS if key in stats}
+                # This callback runs just before the coordinator counts the accepted route.
+                counts.update(complete_candidates=1, validation_seconds=validation)
+                diagnostics["first_solution_phases"] = dict(
+                    full_field_load_seconds=load, candidate_validation_seconds=validation,
+                    search_counts=counts,
+                    remaining_search_seconds=max(0., elapsed-load-validation),
+                    reported_expansion_seconds={side: worker.get("expansion_seconds", 0.)
+                        for side, worker in getattr(planner, "worker_stats", {}).copy().items()},
+                    risk_batch=weather.batch.stats.copy() if weather.batch else None)
             resolved = quality['deadline'] is not None
             if resolved:
                 quality['resolved'] = True
@@ -222,6 +252,37 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
                 quality_progress('resolved',assessment)
             return result
         return None
+
+    def accept(candidate):
+        nonlocal validation_seconds, direct_cost
+        started = time.monotonic()
+        try:
+            checkpoint()
+            raw = clean_points(candidate["points"])
+            cost = weather.route_cost(raw)
+            if raw == direct_points:
+                direct_cost = cost
+            if not math.isfinite(cost):
+                return None
+            early = None
+            def before_shortcuts(points, checked_cost, stats):
+                nonlocal early
+                early = verify_geometry(candidate, started, points, checked_cost,
+                                        {**stats,"stage":"before_optional_shortcuts"}, interim=True)
+            # Only the interactive comparison workflow publishes this additional
+            # independently checked incumbent. Stop-on-first callers still get
+            # the fully refined route. The same worker immediately resumes the
+            # same geometry after the callback.
+            quick = (best is None and publish is not None and request.optimize_during_display
+                     and not request.stop_on_first_feasible and candidate_validator is None)
+            refiner = RouteRefiner(weather, raw, prefer_simple=request.prefer_simple_route, checked_cost=cost,
+                                   before_shortcuts=before_shortcuts if quick else None)
+            points, cost, stats = refiner.finish()
+            if early and early["points"] == points:
+                return early
+            return verify_geometry(candidate, started, points, cost, stats) or early
+        finally:
+            validation_seconds += time.monotonic() - started
 
     attempt = {"phase": "segmented_bidirectional_search", "algorithm": planner_type}
     diagnostics["attempts"].append(attempt)
@@ -238,6 +299,8 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
         quality['extra_search_seconds'] = time.monotonic()-quality['started']
         quality_progress('retry_exhausted',quality.get('last_rejected'))
         attempt.update(planner.diagnostics(),stop_reason='route_quality_retry_exhausted')
+        if specified_deadline is not None:
+            return empty('quality_unconfirmed','指定起飞时刻搜索超时，尚未确认合适的非盘旋路线')
         return empty('quality_unconfirmed','已额外搜索10秒，尚未确认不含明显折返或局部盘旋的可行路线')
     except TemporalSearchExhausted as exc:
         attempt.update(exc.diagnostics, message=str(exc))

@@ -8,7 +8,7 @@ cost logic.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from math import asin, cos, hypot, radians, sin, sqrt
+from math import asin, cos, hypot, isfinite, radians, sin, sqrt
 from typing import Any
 
 import numpy as np
@@ -73,7 +73,7 @@ class EdgeCost:
 
 def normalize_risk(value: float, safe_value: float, limit_value: float) -> float:
     """Normalize a risk variable to [0, 1] between safe and limit values."""
-    if not np.isfinite(value):
+    if not isfinite(value):
         return 1.0
     if limit_value <= safe_value:
         return 1.0 if value >= limit_value else 0.0

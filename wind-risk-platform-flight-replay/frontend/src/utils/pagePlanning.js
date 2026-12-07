@@ -8,7 +8,7 @@ export function createPageRouteCache({maxEntries=24,maxBytes=4*1024*1024,target=
   const entries=new Map()
   let bytes=0,epoch=0
   const versionKey=(payload,version) => version?.forecast_revision && version?.planning_runtime_id
-    ? canonical([payload.source,payload.level,payload.cycle,payload.valid_time,version.forecast_revision,version.planning_runtime_id,version.wind_time_model]) : null
+    ? canonical([payload.source,payload.level,payload.cycle,payload.forecast_minutes,payload.valid_time,payload.map_revision,version.forecast_revision,version.planning_runtime_id,version.wind_time_model]) : null
   const endpoints=payload => canonical([payload.start,payload.end])
   const key=(payload,version) => {
     const weather=versionKey(payload,version)

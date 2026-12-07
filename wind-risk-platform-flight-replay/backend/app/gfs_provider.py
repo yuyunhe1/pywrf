@@ -156,14 +156,31 @@ def describe_grib(path: Path) -> GfsFile | None:
     )
 
 
+def managed_data_dir():
+    default = Path(__file__).resolve().parents[2] / "data" / "gfs_hourly"
+    root = Path(os.getenv("GFS_REALTIME_DOWNLOAD_DIR", str(default))).resolve()
+    # Older Linux releases mount /gfs as a separate filesystem.
+    return root / "hourly" if root == Path("/gfs") else root
+
+
+def discover_files():
+    root = managed_data_dir()
+    mirror = os.getenv("PLATFORM_GFS_MIRROR")
+    index = Path(mirror) / "published.json" if mirror else None
+    return _discover_files(root, root.stat().st_mtime_ns if root.is_dir() else None,
+                           index.stat().st_mtime_ns if index and index.is_file() else None)
+
+
 @lru_cache(maxsize=1)
-def discover_files() -> tuple[GfsFile, ...]:
+def _discover_files(managed_root, managed_stamp, mirror_stamp) -> tuple[GfsFile, ...]:
     """Index all existing GRIB2 files under configured data directories."""
     by_selection: dict[tuple[str, int], GfsFile] = {}
     for root in configured_data_dirs():
         if not root.exists():
             continue
         for path in root.rglob("*.grib2"):
+            if any(part.startswith(".gfs-download-") for part in path.parts) or managed_root in path.parents:
+                continue
             item = describe_grib(path)
             if item:
                 key = (item.cycle, item.forecast_hour)
@@ -177,19 +194,43 @@ def discover_files() -> tuple[GfsFile, ...]:
                 )
                 if existing is None or priority > existing_priority:
                     by_selection[key] = item
+    mirror=os.getenv("PLATFORM_GFS_MIRROR")
+    if mirror:
+        root=Path(mirror)
+        index=root/"published.json"
+        if index.exists():
+            for files in json.loads(index.read_text(encoding="utf8")).values():
+                batch=[]
+                for relative in files:
+                    if not re.fullmatch(r"[a-f0-9]{64}/[\w.-]+\.grib2",relative): break
+                    path=root/relative
+                    item=describe_grib(path) if path.is_file() else None
+                    if item is None: break
+                    batch.append(item)
+                else:
+                    by_selection.update({(item.cycle,item.forecast_hour):item for item in batch})
+    for marker in managed_root.glob("[0-9]" * 10 + "/.v2-hourly"):
+        for path in marker.parent.glob("*.grib2"):
+            item = describe_grib(path)
+            if item:
+                by_selection[item.cycle, item.forecast_hour] = item
     return tuple(sorted(by_selection.values(), key=lambda item: (item.cycle, item.forecast_hour)))
 
 
 def refresh_file_index() -> None:
     """Clear the cached file index after new downloads arrive."""
     with ECCODES_LOCK:
-        discover_files.cache_clear()
+        _discover_files.cache_clear()
         _get_grid_cached.cache_clear()
 
 
 def availability() -> dict:
     """Return selections currently backed by discovered GFS files."""
-    files = tuple(item for item in discover_files() if is_selectable_valid_time(item.valid_time))
+    now = _current_utc()
+    indexed = discover_files()
+    managed = managed_data_dir()
+    latest = max((item.cycle for item in indexed if item.path.parent.parent == managed), default=None)
+    files = [item for item in indexed if (latest is None or item.cycle == latest) and _parse_utc_label(item.valid_time) >= now]
     forecast_hours_by_cycle: dict[str, list[int]] = {}
     valid_time_options: dict[str, dict] = {}
     for item in files:

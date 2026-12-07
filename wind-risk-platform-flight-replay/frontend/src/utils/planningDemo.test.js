@@ -62,6 +62,19 @@ test('short routes are one exact leg; inconsistent timing cannot produce an inve
   assert.throws(() => planningDemoGeometry(short), /不一致/)
 })
 
+test('the visible first-solution timestamp excludes a painted search prefix until that geometry is verified', async () => {
+  const app = setup(), prefix = route([[0,0],[.01,0]])
+  app.controller.show(prefix)
+  await flush()
+  app.acknowledge()
+  assert.equal(app.state().verifiedVisible, false)
+  const verified = { ...prefix, departure_at: prefix.flight_profile.departure_at, level: prefix.flight_profile.level,
+    analysis: { navigation_allowed: true }, time_aware: true,
+    flight_profile: { ...prefix.flight_profile, analysis: { samples: [{},{}] } } }
+  app.controller.show(verified)
+  assert.equal(app.state().verifiedVisible, true)
+})
+
 test('blue prefix and background commit only after matching draw acknowledgment; pause for two seconds', async () => {
   const app = setup(), original = route(), before = JSON.stringify(original)
   app.controller.show(original); await flush()

@@ -44,8 +44,139 @@ def engine(req,data,updates,published):
     return Workflow(req,data,report,published.append,now=lambda:BASE)
 
 
-def test_sixty_second_initial_policy_releases_attempt_and_runs_hour_offsets_together(monkeypatch):
-    monkeypatch.setenv('ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS','.2')
+@pytest.mark.parametrize('initial,budget', [(True,120), (False,60)])
+def test_default_first_solution_deadline(monkeypatch, initial, budget):
+    monkeypatch.delenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS', raising=False)
+    monkeypatch.delenv('ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS', raising=False)
+    clock = [1000.]
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    def search(*args, **kwargs):
+        clock[0] += budget - .01
+        checkpoint()
+        clock[0] = 1000. + budget
+        checkpoint()
+        pytest.fail('Unconfirmed attempt ran past its deadline')
+    monkeypatch.setattr(module, 'compute_temporal_plan', search)
+    with planning_scope(monotonic()+5, Event()):
+        work = engine(job_request(end=(.1,0)), dataset(), [], [])
+        assert work.attempt(BASE, initial=initial) is None
+    assert work.attempts[0]['status'] == 'unconfirmed'
+    assert work.attempts[0]['elapsed_seconds'] == budget
+
+
+def test_specified_budget_scales_by_flight_time_and_caps(monkeypatch):
+    for key in ('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','ROUTE_PLAN_SPECIFIED_MAX_SECONDS'):
+        monkeypatch.delenv(key, raising=False)
+    # Endpoints alone are close, but the required detour adds nearly two hours.
+    points=[(0.,0.),(.3,0.),(.01,0.)]
+    q=job_request(start=points[0],end=points[-1],required_waypoints=points,average_ground_speed_mps=10)
+    budget=module.specified_budget(q)
+    assert 1.8*3600 < budget['min_flight_seconds'] < 1.9*3600
+    assert budget['first_solution_budget_seconds']==math.ceil(budget['min_flight_seconds']/30)
+    assert module.specified_budget(q.model_copy(update={'average_ground_speed_mps':50}))['first_solution_budget_seconds']==120
+    assert module.specified_budget(job_request(end=(20.,0.)))['first_solution_budget_seconds']==600
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','15')
+    assert module.specified_budget(q)['first_solution_budget_seconds']==15
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_MAX_SECONDS','20')
+    assert module.specified_budget(q)['first_solution_budget_seconds']==20
+
+
+def test_long_route_keeps_original_departure_past_120s(monkeypatch):
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','120')
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_MAX_SECONDS','600')
+    clock=[monotonic()]
+    monkeypatch.setattr(module,'monotonic',lambda:clock[0])
+    q=job_request(average_ground_speed_mps=10)
+    value=plan(q,dataset())
+    def search(req, data, bbox, cells, publish, **kw):
+        clock[0]+=150
+        checkpoint()
+        publish(value)
+        return value
+    monkeypatch.setattr(module,'compute_temporal_plan',search)
+    with planning_scope(clock[0]+170, Event()):
+        updates=[]; work=engine(q,dataset(),updates,[])
+        assert work.run() is value
+    assert len(work.attempts)==1 and updates[-1]['requested_status']=='allowed'
+    assert work.attempts[0]['first_feasible_seconds']==150
+    assert work.attempts[0]['first_solution_budget_seconds']==170
+
+
+@pytest.mark.parametrize(('initial_result','reason','terminal'),[
+    ({'route_status':'resource_limit','planning_diagnostics':{'attempts':[{'limit_type':'arrival_labels'}]}},
+        'arrival_labels',None),
+    ({'route_status':'no_feasible_route','reason_code':'origin_wind_limit'},'origin_wind_limit',None),
+    ({'route_status':'data_insufficient','planning_message':'预报覆盖不足'},'data_insufficient','data_insufficient'),
+    ({'route_status':'resource_limit','planning_diagnostics':{'attempts':[{'limit_type':'cgroup_memory'}]}},
+        'cgroup_memory','resource_limit'),
+])
+def test_future_fallback_records_reason(monkeypatch,initial_result,reason,terminal):
+    def search(req,data,bbox,cells,publish,**kw):
+        if req.departure_at==BASE: return initial_result
+        publish(plan(req,data))
+        checkpoint()
+    monkeypatch.setattr(module,'compute_temporal_plan',search)
+    with planning_scope(monotonic()+5,Event()):
+        updates=[];work=engine(job_request(),dataset(),updates,[])
+        assert work.run() is None
+    assert updates[-1]['requested_reason']==reason
+    assert updates[-1]['requested_status']==('blocked' if reason=='origin_wind_limit' else 'unknown')
+    if terminal:
+        assert updates[-1]['stage']==terminal and len(work.attempts)==1
+    else:
+        assert len(work.attempts)>1 and any(row['stage']=='future_search' for row in updates)
+
+
+def test_start_wind_limit_is_reported_from_the_actual_wind_check():
+    data=dataset(lambda hour,u,v:u.fill(10.))
+    with planning_scope(monotonic()+5,Event()):
+        work=engine(job_request(),data,[],[])
+        assert work.attempt(BASE,initial=True) is None
+    assert work.attempts[0]['stop_reason']=='origin_wind_limit'
+
+
+def test_memory_pressure_after_label_limit_prevents_future_submissions(monkeypatch):
+    result={'route_status':'resource_limit','planning_diagnostics':{'attempts':[{'limit_type':'arrival_labels'}]}}
+    monkeypatch.setattr(module,'compute_temporal_plan',lambda *a,**kw:result)
+    monkeypatch.setattr(module,'memory_pressure',lambda:{'limit_type':'available_memory'})
+    with planning_scope(monotonic()+5,Event()):
+        updates=[];work=engine(job_request(),dataset(),updates,[])
+        work.run()
+    assert len(work.attempts)==1 and updates[-1]['stage']=='resource_limit'
+    assert updates[-1]['requested_reason']=='arrival_labels'
+
+
+def test_future_attempts_skip_expired_times_and_use_the_injected_clock(monkeypatch):
+    tested=[]
+    def search(req,*a,**kw):
+        tested.append(req.departure_at)
+        return {'route_status':'no_feasible_route','reason_code':'origin_wind_limit'}
+    monkeypatch.setattr(module,'compute_temporal_plan',search)
+    current=BASE+timedelta(minutes=70,seconds=1)
+    with planning_scope(monotonic()+5,Event()):
+        work=Workflow(job_request(),dataset(),lambda x:None,lambda x:None,now=lambda:current)
+        work.run()
+    assert tested[0]==BASE
+    assert BASE+timedelta(hours=2) in tested[1:] and BASE+timedelta(minutes=80) in tested[1:]
+    assert all(t>=current for t in tested[1:])
+    assert all(t.timestamp()+work.specified_budget['min_flight_seconds']<=work.dataset.frames[-1][0] for t in tested)
+
+
+def test_parent_deadline_stops_before_future_stage(monkeypatch):
+    def search(*args,**kw):
+        while True:
+            checkpoint()
+            sleep(.002)
+    monkeypatch.setattr(module,'compute_temporal_plan',search)
+    with pytest.raises(PlanningTimedOut),planning_scope(monotonic()+.15,Event()):
+        updates=[]; work=engine(job_request(),dataset(),updates,[])
+        work.run()
+    assert len(work.attempts)==1 and work.attempts[0]['status']=='timed_out'
+    assert all(u['stage']!='future_search' for u in updates)
+
+
+def test_specified_timeout_releases_attempt_and_runs_hour_offsets_together(monkeypatch):
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','.2')
     barrier=Barrier(2); times=[]
     def compute(req,data,bbox,cells,publish,candidate_validator=None):
         offset=(req.departure_at-BASE).total_seconds()
@@ -68,7 +199,7 @@ def test_sixty_second_initial_policy_releases_attempt_and_runs_hour_offsets_toge
 
 
 def test_first_solution_removes_initial_limit_and_keeps_optimizing(monkeypatch):
-    monkeypatch.setenv('ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS','.2')
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','.2')
     def compute(req,data,bbox,cells,publish,candidate_validator=None):
         value=plan(req,data);publish(value)
         sleep(.25);checkpoint()
@@ -80,6 +211,60 @@ def test_first_solution_removes_initial_limit_and_keeps_optimizing(monkeypatch):
         assert work.run()['analysis']['navigation_allowed']
     assert len(work.attempts)==1 and published
     assert updates[-1]['requested_status']=='allowed'
+
+
+def test_page_cleanup_keeps_only_scalar_first_attempt_statistics(monkeypatch):
+    from app.planning_control import search_progress
+    ready=Event()
+    def search(req,data,bbox,cells,publish,candidate_validator=None):
+        search_progress(dict(statistics={"forward_labels":19,"pending_connections":3,
+            "weather":{"full_field_load_seconds":.2}}, forward=[{"points":[req.start,req.end]}]))
+        ready.set()
+        while True:
+            checkpoint()
+            sleep(.005)
+    monkeypatch.setattr(module,"compute_temporal_plan",search)
+    manager=RecommendationJobManager(workers=1,timeout_seconds=10)
+    try:
+        job=manager.submit_workflow(job_request(client_instance_id="stats",client_request_sequence=1),dataset())
+        assert ready.wait(3)
+        manager.cancel_client("stats",1,forget=True)
+        manager.jobs[job["job_id"]].future.result(timeout=3)
+        state=manager.snapshot(job["job_id"])
+        summary=state["first_search_summary"]
+        assert summary["status"]=="cancelled" and summary["forward_labels"]==19
+        assert summary["pending_connections"]==3 and summary["preparation_seconds"]==.2
+        assert all(isinstance(v,(int,float,str,type(None))) for v in summary.values())
+        assert not {"start","end","points","client_instance_id","seed_routes"} & summary.keys()
+        assert not state["result"] and not state["search_progress"] and not state["workflow"]["recommendations"]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize('change', ['replace', 'delete', 'add_frame', 'add_cycle'])
+def test_revision_poll_sees_pinned_frame_and_batch_changes(tmp_path, monkeypatch, change):
+    from app import wrf_cache_provider
+    from app.weather_revision import planning_revision_check
+    monkeypatch.setattr(wrf_cache_provider, 'cache_dir', lambda: tmp_path)
+    folder = tmp_path / '2026112000'
+    folder.mkdir()
+    frame = folder / 'd02_m00010.npz'
+    frame.write_bytes(b'one')
+    check = planning_revision_check('wrf', [frame])
+    (folder / 'downloading.part').write_bytes(b'temporary')
+    assert check()
+    if change == 'replace':
+        import os
+        before = frame.stat()
+        frame.write_bytes(b'two')
+        os.utime(frame, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+    elif change == 'delete':
+        frame.unlink()
+    elif change == 'add_frame':
+        (folder / 'd02_m00020.npz').write_bytes(b'next')
+    else:
+        (tmp_path / '2026112006').mkdir()
+    assert not check()
 
 
 def test_detour_is_bounded_keeps_anchors_and_checks_delayed_suffix():
@@ -134,7 +319,7 @@ def test_window_gains_measure_union_difference_and_unknown_never_claims_benefit(
 
 def test_owned_manager_completes_without_automatically_publishing_future_cards(monkeypatch):
     monkeypatch.setattr(module,'_current_utc',lambda:BASE)
-    monkeypatch.setenv('ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS','.2')
+    monkeypatch.setenv('ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS','.2')
     def compute(req,data,bbox,cells,publish,candidate_validator=None):
         if req.departure_at==BASE:
             while True: checkpoint(); sleep(.002)
@@ -193,7 +378,7 @@ def test_recommendation_parent_stops_both_future_attempts_and_clears_old_progres
     ready=Barrier(3);stopped=[];valid=Event();valid.set()
     def compute(req,data,bbox,cells,publish,candidate_validator=None):
         if req.departure_at==BASE:
-            return {'route_status':'no_feasible_route','planning_message':'起飞时刻的起点风速达到硬上限'}
+            return {'route_status':'no_feasible_route','reason_code':'origin_wind_limit'}
         ready.wait(3)
         try:
             while True: checkpoint();sleep(.005)

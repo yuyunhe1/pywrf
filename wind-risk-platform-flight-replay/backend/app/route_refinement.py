@@ -88,27 +88,32 @@ def cycle_proposals(points):
 
 
 class RouteRefiner:
-    def __init__(self, weather, points, prefer_simple=False):
+    def __init__(self, weather, points, prefer_simple=False, *, checked_cost=None, before_shortcuts=None):
         self.weather = weather
         self.points = clean_points(points)
-        self.cost = weather.route_cost(self.points)
-        self.stats = dict(cycles_removed=0, cycle_checks=0, shortcut_checks=0, slices=0, max_slice_seconds=0.)
+        self.cost = weather.route_cost(self.points) if checked_cost is None else checked_cost
+        self.stats = dict(cycles_removed=0, cycle_checks=0, cycle_scans=0, cycle_rescans_saved=0,
+                          shortcut_checks=0, slices=0, max_slice_seconds=0.)
         self.before = shape_quality(self.points)
+        self.quality = self.before
         self.done = False
         self.prefer_simple = prefer_simple
+        self.before_shortcuts = before_shortcuts
         self.iterator = self._steps()
 
     def _cycle_steps(self):
         # Delete the longest safe cycle, then recompute every passage time.
         # A failed deletion proves nothing about other arrival-time branches.
-        while True:
+        while len(self.points) >= 3:
             changed = False
+            self.stats["cycle_scans"] += 1
             for trial in cycle_proposals(self.points):
                 checkpoint()
                 self.stats["cycle_checks"] += 1
                 cost = self.weather.route_cost(trial)
                 if math.isfinite(cost):
                     self.points, self.cost, changed = trial, cost, True
+                    self.quality = shape_quality(trial)
                     self.stats["cycles_removed"] += 1
                 yield
                 if changed:
@@ -119,34 +124,42 @@ class RouteRefiner:
         if not math.isfinite(self.cost):
             return
         yield from self._cycle_steps()
+        scanned = self.points  # Accepted edits below replace the list, never mutate it.
         if self.prefer_simple:
             from .route_quality import assess_route_quality, quality_shortcuts
-            while not assess_route_quality(self.points,self.weather.speed)['acceptable']:
+            while True:
+                assessment=assess_route_quality(self.points,self.weather.speed)
+                if assessment['acceptable']:
+                    break
                 changed=False
-                for trial in quality_shortcuts(self.points,self.weather.speed):
+                for trial in quality_shortcuts(self.points,self.weather.speed,assessment=assessment):
                     checkpoint()
                     self.stats['shortcut_checks']+=1
                     cost=self.weather.route_cost(trial)
                     # Like cycle deletion, safe reversal removal takes
                     # precedence over soft wind cost. Never skip retiming.
-                    if math.isfinite(cost) and shape_not_worse(shape_quality(trial),shape_quality(self.points)):
-                        self.points,self.cost,changed=trial,cost,True
+                    if math.isfinite(cost):
+                        quality=shape_quality(trial)
+                        if shape_not_worse(quality,self.quality):
+                            self.points,self.cost,self.quality,changed=trial,cost,quality,True
                     yield
                     if changed: break
                 if not changed: break
+        if self.before_shortcuts and len(self.points) > 2:
+            self.before_shortcuts(self.points, self.cost, self.metrics())
         i = 0
         while i < len(self.points) - 2:
-            quality = shape_quality(self.points)
             for j in range(len(self.points) - 1, i + 1, -1):
                 checkpoint()
                 trial = self.points[:i + 1] + self.points[j:]
-                if not shape_not_worse(shape_quality(trial), quality):
+                quality = shape_quality(trial)
+                if not shape_not_worse(quality, self.quality):
                     yield
                     continue
                 self.stats["shortcut_checks"] += 1
                 cost = self.weather.route_cost(trial)
                 if cost <= self.cost + EPS:
-                    self.points, self.cost = trial, cost
+                    self.points, self.cost, self.quality = trial, cost, quality
                     yield
                     break
                 yield
@@ -154,7 +167,6 @@ class RouteRefiner:
         # Check adjacent native grid alternatives too, without forcing a waypoint.
         grid = self.weather.grid
         for i in range(1, len(self.points) - 1):
-            quality = shape_quality(self.points)
             point = self.points[i]
             row, col = int(np.abs(grid.lats - point[1]).argmin()), int(np.abs(grid.lons - point[0]).argmin())
             for dr in (-1, 0, 1):
@@ -162,17 +174,22 @@ class RouteRefiner:
                     if not 0 <= row + dr < len(grid.lats) or not 0 <= col + dc < len(grid.lons):
                         continue
                     alternate = (float(grid.lons[col + dc]), float(grid.lats[row + dr]))
+                    if alternate == self.points[i]:
+                        continue
                     trial = clean_points([*self.points[:i], alternate, *self.points[i + 1:]])
                     q = shape_quality(trial)
-                    if len(trial) != len(self.points) or not shape_not_worse(q, quality):
+                    if len(trial) != len(self.points) or not shape_not_worse(q, self.quality):
                         yield
                         continue
                     cost = self.weather.route_cost(trial)
                     self.stats["shortcut_checks"] += 1
-                    if cost < self.cost - EPS or cost <= self.cost + EPS and shape_key(q) < shape_key(quality):
-                        self.points, self.cost, quality = trial, cost, q
+                    if cost < self.cost - EPS or cost <= self.cost + EPS and shape_key(q) < shape_key(self.quality):
+                        self.points, self.cost, self.quality = trial, cost, q
                     yield
-        yield from self._cycle_steps()
+        if self.points != scanned:
+            yield from self._cycle_steps()
+        elif len(self.points) >= 3:
+            self.stats["cycle_rescans_saved"] += 1
 
     def run_slice(self, seconds=.1):
         began = monotonic()
@@ -186,11 +203,14 @@ class RouteRefiner:
         self.stats["max_slice_seconds"] = max(self.stats["max_slice_seconds"], monotonic() - began)
         return self.done
 
+    def metrics(self):
+        return {**self.stats, "before": self.before.copy(), "after": self.quality.copy()}
+
     def finish(self):
         try:
             while not self.run_slice():
                 checkpoint()
-            return self.points, self.cost, {**self.stats, "before": self.before, "after": shape_quality(self.points)}
+            return self.points, self.cost, self.metrics()
         finally:
             # A cancelled slice otherwise leaves self -> generator -> self,
             # retaining weather and its large edge/array caches until GC.

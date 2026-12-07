@@ -2,8 +2,7 @@
 import { computed } from 'vue'
 import { customRoutePayload } from '../utils/customRouteDrawing'
 
-const props = defineProps({ draft: { type: Object, required: true }, selection: { type: Object, required: true }, speed: Number,
-  purpose: {type:String,default:'fixed'} })
+const props = defineProps({ draft: { type: Object, required: true }, selection: { type: Object, required: true }, speed: Number })
 defineEmits(['rename', 'undo', 'clear', 'cancel', 'save'])
 const validation = computed(() => {
   try { customRoutePayload(props.draft, props.selection); return '' } catch (reason) { return reason.message }
@@ -13,7 +12,7 @@ const validation = computed(() => {
 <template>
   <section v-if="draft.active" class="custom-route-controls" aria-label="自定义绘制航线" :aria-busy="draft.saving">
     <div class="custom-route-heading">
-      <strong>{{ purpose === 'departure_range' ? '绘制必经航点' : '自定义绘制航线' }}</strong>
+      <strong>绘制必经航点</strong>
       <span>{{ draft.points.length }} 个航点</span>
       <span>{{ selection.source?.toUpperCase() }} · {{ selection.level }} · {{ speed }} m/s</span>
     </div>
@@ -26,7 +25,7 @@ const validation = computed(() => {
       <button class="ghost" :disabled="draft.saving || !draft.points.length" @click="$emit('clear')">清空</button>
       <button class="ghost" :disabled="draft.saving" @click="$emit('cancel')">取消</button>
       <button class="primary" :disabled="draft.saving || Boolean(validation)" :title="validation" @click="$emit('save')">
-        <span v-if="draft.saving" class="loading-spinner"></span>{{ draft.saving ? '确认中…' : purpose === 'departure_range' ? '完成绘制并推荐' : '完成绘制并评估' }}
+        <span v-if="draft.saving" class="loading-spinner"></span>{{ draft.saving ? '确认中…' : '完成绘制，选择起飞时间段' }}
       </button>
     </div>
     <p v-if="draft.error" class="custom-route-error" role="alert">{{ draft.error }}</p>

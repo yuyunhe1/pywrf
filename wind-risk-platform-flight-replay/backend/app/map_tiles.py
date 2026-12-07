@@ -7,6 +7,8 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from anyio import CapacityLimiter, from_thread, to_thread
+from anyio.lowlevel import RunVar
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -27,6 +29,7 @@ MAX_TILE_BYTES = int(os.getenv("MAP_TILE_MAX_BYTES", str(2 * 1024 * 1024)))
 _LOCKS_GUARD = threading.RLock()
 _TILE_LOCKS: dict[tuple[int, int, int], threading.Lock] = {}
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_download_limit = RunVar("wind_platform_tile_download_limit")
 
 
 class TileCoordinateError(ValueError):
@@ -83,11 +86,34 @@ def _tile_lock(z: int, x: int, y: int) -> threading.Lock:
         return _TILE_LOCKS.setdefault(key, threading.Lock())
 
 
+def cached_tile(z: int, x: int, y: int) -> Path | None:
+    target = cache_path(z, x, y)
+    if target.is_file() and target.stat().st_size > len(_PNG_SIGNATURE):
+        return target
+    return None
+
+
+async def display_tile(z, x, y, is_disconnected):
+    # Cache hits bypass the queue for slow upstream downloads.
+    hit = await to_thread.run_sync(cached_tile, z, x, y)
+    if hit is not None:
+        return hit
+    limit = _download_limit.get(None)
+    if limit is None:
+        limit = CapacityLimiter(6)
+        _download_limit.set(limit)
+
+    def download_if_needed():
+        if from_thread.run(is_disconnected):
+            return None
+        return get_cached_tile(z, x, y)[0]
+
+    return await to_thread.run_sync(download_if_needed, limiter=limit)
+
+
 def get_cached_tile(z: int, x: int, y: int) -> tuple[Path, bool]:
     """Return a cached tile path and whether it was downloaded in this call."""
     target = cache_path(z, x, y)
-    if target.is_file() and target.stat().st_size > len(_PNG_SIGNATURE):
-        return target, False
 
     # Leaflet may request the same missing tile concurrently. Serialize cache misses
     # so the public upstream receives only one request for each local tile.

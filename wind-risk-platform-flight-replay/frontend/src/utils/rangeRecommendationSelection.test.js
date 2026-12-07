@@ -26,17 +26,25 @@ const setup=(options={})=>{
   const applications=[],requests=[],errors=[],defaults=[],states=[]
   const selector=createRangeRecommendationSelection({now:()=>base,onState:s=>states.push(s),onSelect:r=>applications.push(r),
     requestProfile:async(c,signal)=>{requests.push({card:c,signal});return profile(c)},onError:m=>errors.push(m),
-    onDefault:value=>{defaults.push(value);return true},...options})
+    onDefault:value=>{defaults.push(value)},...options})
   selector.update(workflow())
   return{selector,applications,requests,errors,defaults,states,state:()=>states.at(-1)}
 }
 
-test('default follows scheme 1 without making profile requests; a click changes the actual route/profile/windows',async()=>{
+test('comparison updates leave the map empty until the default is selected, then scheme switches publish full routes',async()=>{
   const app=setup()
-  assert.equal(app.state().selectedId,'1');assert.equal(app.requests.length,0);assert.equal(app.selector.pinned,false)
+  app.selector.update(workflow([card(1),card(2),card(3)],2))
+  assert.equal(app.state().selectedId,null)
+  assert.equal(app.requests.length,0)
+  assert.equal(app.applications.length,0)
+  assert.equal(await app.selector.selectDefault(),true)
+  assert.equal(app.state().selectedId,'1')
+  assert.equal(app.selector.pinned,false)
+  assert.deepEqual(app.applications.map(result=>result.points),[card(1).plan.points])
   assert.equal(await app.selector.select('2'),true)
   const result=app.applications.at(-1)
   assert.equal(app.state().selectedId,'2');assert.equal(app.selector.pinned,true)
+  assert.equal(await app.selector.selectDefault(),false)
   assert.deepEqual(result.points,card(2).plan.points)
   assert.equal(result.departure_at,at(20));assert.deepEqual(result.departure_windows,card(2).windows)
   assert.equal(result.analysis.max_wind_speed,2);assert.equal(result.analysis.interpolated_max_wind_speed,.5)
@@ -98,8 +106,12 @@ test('an updated departure for the selected geometry is re-evaluated instead of 
 
 test('a removed or peak-ineligible selection falls back to the current default with a notice',async()=>{
   const app=setup();await app.selector.select('3')
-  app.selector.update({...workflow([card(1),card(2)],2),peak_wind_limit_mps:2.5})
+  const eligible=[card(1),card(2)]
+  for(const option of eligible) option.windows.peak_wind_limit_mps=2.5
+  app.selector.update({...workflow(eligible,2),peak_wind_limit_mps:2.5})
+  await flush()
   assert.equal(app.state().selectedId,'1');assert.equal(app.selector.pinned,false)
+  assert.deepEqual(app.applications.at(-1).points,card(1).plan.points)
   assert.equal(app.defaults.length,1);assert.match(app.errors[0],/所选方案/)
 })
 
@@ -115,9 +127,10 @@ test('new jobs and data versions reset pending selections and reject old respons
 test('an invalid returned forecast identity or hard-constraint verdict cannot become the selected route',async()=>{
   for(const change of [{dataset_id:'wrong'},{source:'gfs'},{departure_at:at(21)},
     {average_ground_speed_mps:50},{analysis:{navigation_allowed:false}}]) {
-    const app=setup({requestProfile:async c=>({...profile(c),...change})})
+    const app=setup({requestProfile:async c=>c.id==='1' ? profile(c) : {...profile(c),...change}})
+    await app.selector.selectDefault()
     assert.equal(await app.selector.select('2'),false)
-    assert.equal(app.applications.length,0)
+    assert.equal(app.applications.length,1)
     assert.equal(app.state().selectedId,'1');assert.equal(app.errors.length,1)
   }
   assert.throws(()=>rangeSelectionResult({...card(2),windows:{...card(2).windows,dataset_id:'wrong'}},profile(card(2)),workflow(),base),/窗口/)

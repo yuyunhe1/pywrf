@@ -1,6 +1,7 @@
 """Bounded background planning jobs retaining the best published route."""
 
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -41,6 +42,22 @@ def candidate_score(result: dict) -> tuple:
     return (0 if feasible and not reference else 1, *objective)
 
 
+def display_preview(route):
+    """Keep the verified geometry and timing needed to draw a superseded route."""
+    profile = route["flight_profile"]
+    samples = profile.get("analysis", {}).get("samples", [])
+    timing = {key: profile[key] for key in (
+        "dataset_id", "level", "departure_at", "average_ground_speed_mps", "flight_duration_seconds",
+        "frame_times", "wind_time_model", "wind_time_step_seconds",
+    ) if key in profile}
+    return {
+        **{key: route[key] for key in ("points", "time_aware", "dataset_id", "departure_at", "level",
+                                      "average_ground_speed_mps", "objective_cost", "display_quality") if key in route},
+        "analysis": {"navigation_allowed": route["analysis"]["navigation_allowed"]},
+        "flight_profile": {**timing, "analysis": {"samples": samples[:1] + samples[-1:] if len(samples) > 1 else samples}},
+    }
+
+
 @dataclass
 class RouteJob:
     job_id: str
@@ -70,6 +87,7 @@ class RouteJob:
     finish_reason: str | None = None
     comparison_deadline: float | None = None
     display_segment_seconds: float | None = None
+    display_history: deque | None = None
     route_quality: dict | None = None
     quality_retry_deadline: float | None = None
     finish_after_quality: bool = False
@@ -138,6 +156,8 @@ class RouteJobManager:
             job.on_finish = on_finish
             if getattr(request, 'optimize_during_display', False) and not getattr(request, 'stop_on_first_feasible', False):
                 job.display_segment_seconds = request.display_segment_seconds
+                if getattr(request, 'mode', 'specified_time') == 'specified_time' and getattr(request, 'planner_type', None) != 'wrf_v3':
+                    job.display_history = deque()
             self.jobs[job.job_id] = job
             job.future = self.executor.submit(self._run, job, compute, request)
             if (job.client_instance_id or job.display_segment_seconds is not None) and self.monitor is None:
@@ -156,6 +176,7 @@ class RouteJobManager:
 
     def _discard_results(self,job):
         job.result=None;job.score=None;job.search_progress=None;job.on_finish=None
+        job.display_history=None
         job.revision+=1;job.progress_revision+=1
         job.revision_check=None
         job.release_results=False
@@ -218,9 +239,10 @@ class RouteJobManager:
                     departure = datetime.fromisoformat(result['departure_at'].replace('Z', '+00:00')).timestamp()
                     duration = result['flight_profile']['flight_duration_seconds']
                     segments = max(1, math.ceil((departure + duration) / 600 - 1e-8) - math.floor(departure / 600))
-                    # Changed geometry may need to redraw earlier legs. The
-                    # parent budget remains the absolute cap on extensions.
+                    # A changed geometry starts its display at the departure point.
                     job.comparison_deadline = min(job.deadline, monotonic() + segments * job.display_segment_seconds + 15)
+                    if job.display_history is not None and job.score is not None and job.score[0] == 0:
+                        job.display_history.append((job.revision, display_preview(job.result)))
                 job.result = deepcopy(result)
                 job.score = score
                 job.revision += 1
@@ -294,11 +316,17 @@ class RouteJobManager:
         with self.lock:
             job = self.jobs[job_id]
             self._expire(job)
+            # The page acknowledges received revisions on its next poll. A
+            # burst carries the earlier geometries in order alongside the full best.
+            history = job.display_history
+            while history and since_revision is not None and history[0][0] <= since_revision:
+                history.popleft()
             return {
                 "job_id": job.job_id,
                 "status": job.status,
                 "revision": job.revision,
                 "result": deepcopy(job.result) if since_revision != job.revision else None,
+                **({"display_updates": [deepcopy(preview) for _, preview in history]} if history is not None else {}),
                 "has_result": job.result is not None,
                 "feasible": bool(job.score is not None and job.score[0] == 0),
                 "message": job.message,

@@ -5,7 +5,7 @@ complete, retimed, independently checked route. Frontier geometry is separate.
 """
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_validation
 from contextvars import copy_context
 import math
 from multiprocessing.connection import wait
@@ -14,14 +14,13 @@ import time
 from uuid import uuid4
 from threading import Event
 
-import numpy as np
-
 from .direction_pool import direction_pool, direction_lease
 from .forecast_transport import describe_dataset
 from .planning_control import checkpoint, current_control, planning_scope, PlanningTimedOut
 from .planning_limits import DEFAULT_MAX_TEMPORAL_LABELS, integer_setting, memory_pressure
-from .route_refinement import RouteRefiner, clean_points, shape_quality
-from .segmented_routing import SegmentedPlanner, Forward, Backward, MODEL
+from .route_refinement import RouteRefiner, clean_points
+from .route_service import EARTH_RADIUS_KM
+from .segmented_routing import CORRIDOR_COUNTERS, SegmentedPlanner, Forward, Backward, MODEL
 from .temporal_routing import TemporalSearchExhausted
 
 
@@ -31,57 +30,99 @@ class ParallelPlanner(SegmentedPlanner):
         self.bbox = bbox
         self.labels = {"forward": {}, "backward": {}}
         self.buckets = {"forward": defaultdict(set), "backward": defaultdict(set)}
+        self.covered = {"forward": set(), "backward": set()}
+        self.latest_id = {"forward": -1, "backward": -1}
+        # A valid 600 s connector can only reach the same or an adjacent bin.
+        # Use the widest longitude excursion on this grid, including near poles.
+        self.join_seconds = 600 + 1e-6
+        angle = min(math.pi, self.weather.speed * self.join_seconds / (1000 * EARTH_RADIUS_KM))
+        self.lat_span = max(1e-9, math.degrees(angle) + 1e-10)
+        latitude = math.radians(max(abs(float(v)) for v in self.weather.grid.lats))
+        longitude_span = (180. if latitude + angle >= math.pi/2 else
+                          math.degrees(math.asin(min(1., math.sin(angle)/math.cos(latitude)))))
+        self.lon_bins = max(1, math.floor(360/max(1e-9, longitude_span)))
         self.f_times, self.b_windows = defaultdict(list), defaultdict(list)
         self.joins, self.pending = deque(), deque()
-        self.joined = set()
         self.worker_stats = {}
         self.intervals = {"forward": [], "backward": []}
-        self.ids = {}
         self.future = None
         self.initial_connection_tried = False
         self.validation_turn = 0
+        self.stats.update(empty_join_queries_avoided=0, indexed_join_queries=0,
+                          validation_submissions=0, validation_without_result=0, validation_seconds=0.)
 
     def cell(self, point):
-        return int(np.abs(self.weather.grid.lats - point[1]).argmin()), int(np.abs(self.weather.grid.lons - point[0]).argmin())
+        return math.floor(point[1]/self.lat_span), math.floor((point[0]+180)*self.lon_bins/360) % self.lon_bins
 
-    def near_nodes(self, point, side):
-        grid, radius = self.weather.grid, self.weather.speed * 600
-        row, col = self.cell(point)
-        dr = math.ceil(radius / max(1., abs(float(grid.lats[1] - grid.lats[0])) * 110574)) + 2
-        dc = math.ceil(radius / max(1., abs(float(grid.lons[1] - grid.lons[0])) * 111320 * math.cos(math.radians(point[1])))) + 2
-        nodes = []
-        for r in range(max(0, row - dr), min(len(grid.lats), row + dr + 1)):
-            for c in range(max(0, col - dc), min(len(grid.lons), col + dc + 1)):
-                nodes.extend(tuple(self.buckets[side].get((r, c), ())))
-        return nodes
+    def adjacent(self, cell):
+        row, col = cell
+        for r in (row-1, row, row+1):
+            for c in (col-1, col, col+1):
+                yield r, c % self.lon_bins
 
-    def matching(self, label, side):
+    def index_label(self, side, label, point, identifier):
+        cell = self.cell(point)
         if side == "forward":
-            for node in self.near_nodes(label.point, "backward"):
+            first = last = label.stamp
+            query_start, query_end = first, last + self.join_seconds
+            opposite = "backward"
+            insort(self.f_times[label.node], (label.stamp, identifier, label))
+        else:
+            first, last = label.window.start, label.window.end
+            query_start, query_end = math.nextafter(first, -math.inf) - self.join_seconds, last
+            opposite = "forward"
+        self.latest_id[side] = identifier
+        for frame in range(math.floor(first/600), math.floor(last/600)+1):
+            if side == "backward":
+                self.b_windows[label.node, frame].append((identifier,label))
+            nodes = self.buckets[side][cell, frame]
+            if not nodes:
+                self.covered[side].update((near, frame) for near in self.adjacent(cell))
+            nodes.add(label.node)
+        frames = range(math.floor(query_start/600), math.floor(query_end/600)+1)
+        if any((cell, frame) in self.covered[opposite] for frame in frames):
+            # The later insertion owns this pair. A lazy iterator must not also
+            # join labels inserted AFTER it was scheduled.
+            self.joins.append(self.matching(label, side, cell, frames, opposite, self.latest_id[opposite]))
+            self.stats["indexed_join_queries"] += 1
+        else:
+            self.stats["empty_join_queries_avoided"] += 1
+
+    def matching(self, label, side, cell, frames, opposite, cutoff):
+        nodes = set()
+        for near in self.adjacent(cell):
+            for frame in frames:
+                nodes.update(self.buckets[opposite].get((near,frame), ()))
+        if side == "forward":
+            for node in nodes:
                 point = self.graph.point(node)
                 duration = self.distance(label.point, point) * 1000 / self.weather.speed
-                if duration > 600 + 1e-6:
+                if duration > self.join_seconds:
                     continue
                 stamp = label.stamp + duration
-                for backward in tuple(self.b_windows.get((node, int(stamp // 600)), ())):
+                for identifier, backward in self.b_windows.get((node, int(stamp // 600)), ()):
+                    if identifier > cutoff:
+                        break
                     if backward.window.contains(stamp):
                         yield label, backward
         else:
             point = self.graph.point(label.node)
-            for node in self.near_nodes(point, "forward"):
+            for node in nodes:
                 duration = self.distance(self.graph.point(node), point) * 1000 / self.weather.speed
-                if duration > 600 + 1e-6:
+                if duration > self.join_seconds:
                     continue
                 values = self.f_times[node]
-                lo = bisect_left(values, (label.window.start - duration, -1))
-                hi = bisect_right(values, (label.window.end - duration, math.inf))
-                for _, _, forward in values[lo:hi]:
-                    if label.window.contains(forward.stamp + duration):
+                lo = bisect_left(values, (math.nextafter(label.window.start, -math.inf) - duration, -1))
+                hi = bisect_right(values, (math.nextafter(label.window.end, math.inf) - duration, math.inf))
+                for _, identifier, forward in values[lo:hi]:
+                    if identifier <= cutoff and label.window.contains(forward.stamp + duration):
                         yield forward, label
 
     def ingest(self, value):
         side = value["role"]
+        expanded_seconds = self.worker_stats.get(side, {}).get("expansion_seconds", 0.)
         self.worker_stats[side] = {key: value[key] for key in ("pid", "weather", "peak_memory_mb")}
+        self.worker_stats[side]["expansion_seconds"] = expanded_seconds + value["end"] - value["start"]
         self.worker_stats[side].update({key:value['statistics'][key] for key in
             ('wind_guidance_model','wind_guidance_seconds') if key in value['statistics']})
         self.intervals[side].append((value["start"], value["end"]))
@@ -89,6 +130,9 @@ class ParallelPlanner(SegmentedPlanner):
         stats = value["statistics"]
         for key in (f"{side}_expanded", f"{side}_labels"):
             self.stats[key] = stats[key]
+        if side == "forward":
+            for key in (*CORRIDOR_COUNTERS, "window_hint_updates", "window_hint_pops", "window_hint_on_time_pops"):
+                self.stats[key] = stats.get(key, 0)
         self.stats[f"{side}_expanded_bbox"] = stats[f"{side}_expanded_bbox"]
         self.stats["max_forward_segment_seconds"] = max(self.stats["max_forward_segment_seconds"], stats["max_forward_segment_seconds"])
         self.stats["reverse_windows_enabled"] = max(self.stats["reverse_windows_enabled"], stats["reverse_windows_enabled"])
@@ -100,21 +144,13 @@ class ParallelPlanner(SegmentedPlanner):
             self.graph.anchors[record["node"]] = record["point"]
             if side == "forward":
                 label = Forward(record["node"], record["point"], record["stamp"], record["cost"], record["distance"], parent, record["pending"])
-                self.forward_at[label.node].append(label)
-                insort(self.f_times[label.node], (label.stamp, record["id"], label))
-                self.front_f.append(label)
-                self.front_f = self.front_f[-32:]
             else:
                 label = Backward(record["node"], record["window"], record["distance"], record["estimate"], parent, record["serial"])
-                self.backward_at[label.node].append(label)
-                for frame in range(int(label.window.start // 600), int(label.window.end // 600) + 1):
-                    self.b_windows[label.node, frame].append(label)
-                self.front_b.append(label)
-                self.front_b = self.front_b[-32:]
             self.labels[side][record["id"]] = label
-            self.ids[id(label)] = record["id"]
-            self.buckets[side][self.cell(record["point"])].add(label.node)
-            self.joins.append(self.matching(label, side))
+            self.index_label(side, label, record["point"], record["id"])
+        front = self.front_f if side == "forward" else self.front_b
+        front.extend(self.labels[side][record["id"]] for record in value["records"][-32:])
+        del front[:-32]
         for candidate in value["candidates"]:
             self._candidate(candidate["points"], candidate["search_phase"])
         if not self.initial_connection_tried and self.expanded:
@@ -161,10 +197,6 @@ class ParallelPlanner(SegmentedPlanner):
             except StopIteration:
                 self.joins.popleft()
                 continue
-            key = self.ids[id(forward)], self.ids[id(backward)]
-            if key in self.joined:
-                continue
-            self.joined.add(key)
             self.connect(forward, backward)
 
     def diagnostics(self):
@@ -181,7 +213,7 @@ class ParallelPlanner(SegmentedPlanner):
         from .route_jobs import candidate_score
         result = {**candidate, "points": points, "objective_cost": cost,
                   "distance_km": sum(self.distance(a, b) for a, b in zip(points, points[1:])),
-                  "shape_quality": shape_quality(points), "refinement": refinement,
+                  "shape_quality": refinement["after"], "refinement": refinement,
                   "analysis": {"navigation_allowed": True}}
         return result if self.best is None or candidate_score(result) < candidate_score(self.best) else None
 
@@ -209,19 +241,26 @@ class ParallelPlanner(SegmentedPlanner):
             def is_set(self):
                 return validation_stop.is_set() or bool(control and control.cancel.is_set())
         def validate(value):
-            with planning_scope(deadline, ValidationCancel()):
-                connection = value.get('connection_check')
-                if connection and not self.weather.edge(*connection['points']).allowed(connection['departure']):
-                    return None
-                value = {key:item for key,item in value.items() if key != 'connection_check'}
-                return (accept or self._accept_default)(value)
+            started = time.monotonic()
+            try:
+                with planning_scope(deadline, ValidationCancel()):
+                    connection = value.get('connection_check')
+                    if connection and not self.weather.edge(*connection['points']).allowed(connection['departure']):
+                        return None
+                    value = {key:item for key,item in value.items() if key != 'connection_check'}
+                    return (accept or self._accept_default)(value)
+            finally:
+                self.stats['validation_seconds'] += time.monotonic() - started
         compare_seconds = integer_setting("ROUTE_PLAN_SEGMENTED_IMPROVEMENT_SECONDS", 0)
         frontier_closed = False
+        latest_windows = None
+        sent_version = acknowledged_version = 0
         try:
             for role, item in workers.items():
                 item["connection"].send(dict(type="start", token=token, dataset=dataset_spec,
                     request=self.weather.request.model_dump(mode="json"), bbox=self.bbox,
-                    algorithm=self.algorithm, deadline=deadline, weather_loading_mode=self.weather.loading_mode))
+                    algorithm=self.algorithm, deadline=deadline, weather_loading_mode=self.weather.loading_mode,
+                    use_window_hints=self.use_window_hints))
                 sent.add(role)
             for points in self.weather.request.seed_routes:
                 self._candidate(points,'cached_seed')
@@ -248,6 +287,10 @@ class ParallelPlanner(SegmentedPlanner):
                     if value["type"] == "batch":
                         if not frontier_closed:
                             self.ingest(value)
+                            if value["role"]=="backward" and value.get("reverse_windows"):
+                                latest_windows=value["reverse_windows"]
+                            if value["role"]=="forward":
+                                acknowledged_version=value.get("hint_version",0)
                     elif value["type"] == "done":
                         done.add(value["role"])
                     elif value["type"] == "error":
@@ -259,10 +302,19 @@ class ParallelPlanner(SegmentedPlanner):
                         if value['error']=='PlanningTimedOut':
                             raise PlanningTimedOut()
                         raise RuntimeError(value["message"] or value["error"])
+                # One small advisory message in flight. A slow forward worker
+                # coalesces updates instead of blocking the coordinator's pipe.
+                if (latest_windows and not frontier_closed and "forward" not in done and self.best is None
+                        and sent_version==acknowledged_version and latest_windows[0]>sent_version):
+                    workers["forward"]["connection"].send(dict(type="reverse_windows",token=token,
+                        dataset_id=self.weather.dataset.dataset_id,update=latest_windows))
+                    sent_version=latest_windows[0]
                 self.drain_joins()
                 if self.future and self.future.done():
                     result = self.future.result()
                     self.future = None
+                    if result is None:
+                        self.stats["validation_without_result"] += 1
                     if result and (self.best is None or candidate_score(result) < candidate_score(self.best)):
                         self.best, self.best_cost = result, result["objective_cost"]
                         self.eta_hint = self.departure + result['distance_km'] * 1000 / self.weather.speed
@@ -280,14 +332,20 @@ class ParallelPlanner(SegmentedPlanner):
                     # Verified goal arrivals and local joins get first access
                     # to validation; a fair oldest-first slot retains remote
                     # proposals rather than letting them block the first route.
-                    priorities = {'cached_seed':-1,'forward_goal':0, 'reverse_start':0, 'bidirectional_join':1,
+                    priorities = {'cached_seed':-2, 'timed_corridor':-1, 'distance_corridor':-1,
+                                  'forward_goal':0, 'reverse_start':0, 'bidirectional_join':1,
                                   'early_temporal_connection':1, 'thirty_minute_connection':2}
                     index = (0 if self.validation_turn % 8 == 0 else min(range(len(self.pending)),
                         key=lambda i: priorities.get(self.pending[i]['search_phase'], 2)))
                     value = self.pending[index]
                     del self.pending[index]
                     context = copy_context()
+                    self.stats["validation_submissions"] += 1
                     self.future = validator.submit(context.run, validate, value)
+                if self.future is not None and (len(self.pending) >= 128 or not channels and not self.joins):
+                    # Backpressure stops pipe reads. Yield the GIL/CPU to the
+                    # validator instead of polling an unfinished future in a tight loop.
+                    wait_for_validation((self.future,), timeout=.005)
                 self.progress()
                 if self.best and self.best_cost <= self.forward_bound(self.graph.start, self.start) * self.weather.config.weights.alpha_distance + 1e-8:
                     self.stats["stop_reason"] = "objective_lower_bound_reached"

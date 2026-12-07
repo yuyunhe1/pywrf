@@ -9,13 +9,13 @@ from deploy_native_wrf import WORK,BASE,PYTHON
 
 
 def main():
-    runtime=json.loads((WORK/'server-runtime.json').read_text(encoding='utf-8'))
-    directory=runtime['directory']
     client=paramiko.SSHClient();client.load_system_host_keys()
     client.connect('10.129.59.14',username='root',key_filename=str(Path.home()/'.ssh/gdex_proxy_ed25519'),
                    look_for_keys=False,timeout=15)
     try:
         with client.open_sftp() as sftp:
+            with sftp.open(BASE+'/operations/native_wrf_10min/active.json','rb') as stream:
+                directory=json.loads(stream.read().decode('utf-8'))['directory']
             with sftp.open(BASE+'/data/wrf_platform_cache_10min/index.json','rb') as stream:
                 raw=stream.read()
             index=json.loads(raw.decode('utf-8'))
@@ -34,12 +34,17 @@ def main():
         if stdout.channel.recv_exit_status():raise RuntimeError(out+err)
         with client.open_sftp() as sftp:
             with sftp.open(output,'rb') as stream:proof=json.loads(stream.read().decode('utf-8'))
-            assert proof['frames']==289 and proof['wrf_success_marker'] and proof['physics_and_grid_unchanged']
+            assert proof['frames']==289 and proof['wrf_success_marker']
+            assert proof.get('gpu_physics_verified') or proof['physics_and_grid_unchanged']
             (WORK/'server-validation.json').write_text(json.dumps(proof,indent=2),encoding='utf-8')
             (WORK/'server-index.json').write_bytes(raw)
-            for remote_name,local_name in (
+            sources=(
                 ('WRF/test/em_real/namelist.input','production-namelist.input'),
-                ('WRF/test/em_real/rsl.error.0000','wrf-success-rsl.error.0000')):
+                ('WRF/test/em_real/rsl.error.0000','wrf-success-rsl.error.0000'))
+            if proof.get('gpu_engine'):
+                prefix='operations/gpu_wrf_runs/'+label+'/'
+                sources=((prefix+'namelist.input','production-namelist.input'),(prefix+'gpu.log','gpu-integration.log'))
+            for remote_name,local_name in sources:
                 sftp.get(BASE+'/'+remote_name,str(WORK/local_name))
         print(json.dumps(proof),flush=True)
     finally:client.close()

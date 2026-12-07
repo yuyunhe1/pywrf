@@ -1,5 +1,15 @@
 @echo off
+@rem The deployment switch is local to this workspace.
 setlocal
+if exist "%~dp0..\..\data\platform_gateway\enabled" if not defined PLATFORM_NODE_TOKEN (
+    set /p "PLATFORM_NODE_TOKEN="<"%~dp0..\..\data\platform_gateway\node.key"
+    set "PLATFORM_NODE_ROLE=local"
+    set "PLATFORM_CLUSTER=primary"
+    set "PLATFORM_STATE_DIR=%~dp0..\..\data\platform_gateway"
+    set "PLATFORM_GFS_MIRROR=%~dp0..\..\data\platform_gateway\gfs-hourly-mirror"
+    set "GFS_AUTO_DOWNLOAD=0"
+    if exist "%~dp0..\..\wind-risk-platform\backend\.venv\Scripts\uvicorn.exe" set "BACKEND_PYTHON_OVERRIDE=%~dp0..\..\wind-risk-platform\backend\.venv\Scripts\python.exe"
+)
 
 cd /d "%~dp0"
 if not defined BACKEND_PORT set "BACKEND_PORT=8001"
@@ -34,6 +44,7 @@ if not defined ROUTE_PLAN_QUEUE_CAPACITY set "ROUTE_PLAN_QUEUE_CAPACITY=8"
 rem Two persistent direction workers per classic planning job; 0 selects the serial reference.
 if not defined ROUTE_PLAN_DIRECTION_PROCESSES set "ROUTE_PLAN_DIRECTION_PROCESSES=2"
 if not defined ROUTE_PLAN_DEPARTURE_CONCURRENCY set "ROUTE_PLAN_DEPARTURE_CONCURRENCY=2"
+if not defined ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS set "ROUTE_PLAN_SPECIFIED_ATTEMPT_SECONDS=120"
 if not defined ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS set "ROUTE_PLAN_DEPARTURE_ATTEMPT_SECONDS=60"
 rem Owned browser jobs are reclaimed after missing owner heartbeats; old scripts are unchanged.
 if not defined ROUTE_PLAN_OWNER_TIMEOUT_SECONDS set "ROUTE_PLAN_OWNER_TIMEOUT_SECONDS=60"
@@ -43,12 +54,12 @@ rem These variables are scoped to this backend process and do not modify system 
 if not defined GFS_AUTO_DOWNLOAD set "GFS_AUTO_DOWNLOAD=1"
 rem Check for new GFS data every 30 minutes, even with no browser open.
 if not defined GFS_REALTIME_CHECK_INTERVAL_SECONDS set "GFS_REALTIME_CHECK_INTERVAL_SECONDS=1800"
-if not defined GFS_REALTIME_DOWNLOAD_DIR set "GFS_REALTIME_DOWNLOAD_DIR=%~dp0..\..\data\gfs_hourly_windcheck"
-if not defined GFS_REALTIME_LOG_DIR set "GFS_REALTIME_LOG_DIR=%~dp0..\..\data\gfs_download_logs"
+if not defined GFS_REALTIME_DOWNLOAD_DIR set "GFS_REALTIME_DOWNLOAD_DIR=%~dp0..\data\gfs_hourly"
+if not defined GFS_REALTIME_LOG_DIR set "GFS_REALTIME_LOG_DIR=%~dp0..\data\gfs_download_logs"
 rem Match the frontend China bbox (73E-135E, 18N-54N).
 if not defined GFS_REALTIME_GLOBAL_REGION set "GFS_REALTIME_GLOBAL_REGION=0"
 if not defined GFS_REALTIME_START_FHOUR set "GFS_REALTIME_START_FHOUR=1"
-if not defined GFS_REALTIME_END_FHOUR set "GFS_REALTIME_END_FHOUR=12"
+if not defined GFS_REALTIME_END_FHOUR set "GFS_REALTIME_END_FHOUR=36"
 if not defined GFS_REALTIME_CYCLE_COUNT set "GFS_REALTIME_CYCLE_COUNT=1"
 if not defined GFS_REALTIME_WIND_MAP_ONLY set "GFS_REALTIME_WIND_MAP_ONLY=0"
 rem Use NOAA's official S3 mirror if the NOMADS filter connection fails.
@@ -91,4 +102,5 @@ if not defined WRF_CACHE_REMOTE_KEY if exist "%USERPROFILE%\.ssh\gdex_proxy_ed25
 set "BACKEND_PYTHON=python"
 if exist "..\..\wind-risk-platform\backend\.venv\Scripts\python.exe" set "BACKEND_PYTHON=%~dp0..\..\wind-risk-platform\backend\.venv\Scripts\python.exe"
 if exist ".venv\Scripts\python.exe" set "BACKEND_PYTHON=%~dp0.venv\Scripts\python.exe"
+if defined BACKEND_PYTHON_OVERRIDE set "BACKEND_PYTHON=%BACKEND_PYTHON_OVERRIDE%"
 "%BACKEND_PYTHON%" -m uvicorn app.main:app %BACKEND_RELOAD_ARG% --port %BACKEND_PORT%

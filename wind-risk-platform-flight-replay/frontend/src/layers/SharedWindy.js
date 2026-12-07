@@ -1,4 +1,6 @@
 import L from 'leaflet'
+import { windGridBounds } from '../utils/windGrid.js'
+import { clipWindCanvas, intersectCanvasRects, projectWindBounds } from '../utils/windCanvasBounds.js'
 
 // Adapted from leaflet-velocity 2.1.4 src/js/windy.js. See SharedWindy.LICENSE.md.
 // Original SHA256: 6ab71b7f590f7f490e12c21632968efdbe888ca02c8e61b9486734f7941d2acd.
@@ -28,7 +30,7 @@ var Windy = function(params) {
   var PARTICLE_REDUCTION = Math.pow(window.devicePixelRatio, 1 / 3) || 1.6; // multiply particle count for mobiles by this amount
   var FRAME_RATE = params.frameRate || 15;
   var FRAME_TIME = 1000 / FRAME_RATE; // desired frames per second
-  var OPACITY = 0.97;
+  var OPACITY = params.opacity ?? 0.97;
 
   var defaulColorScale = [
     "rgb(36,104, 180)",
@@ -347,17 +349,17 @@ var Windy = function(params) {
   var buildBounds = function(bounds, width, height) {
     var upperLeft = bounds[0];
     var lowerRight = bounds[1];
-    var x = Math.round(upperLeft[0]); //Math.max(Math.floor(upperLeft[0], 0), 0);
-    var y = Math.max(Math.floor(upperLeft[1], 0), 0);
-    var xMax = Math.min(Math.ceil(lowerRight[0], width), width - 1);
-    var yMax = Math.min(Math.ceil(lowerRight[1], height), height - 1);
+    var x = Math.max(Math.floor(upperLeft[0]), 0);
+    var y = Math.max(Math.floor(upperLeft[1]), 0);
+    var right = Math.min(Math.ceil(lowerRight[0]), width);
+    var bottom = Math.min(Math.ceil(lowerRight[1]), height);
     return {
       x: x,
       y: y,
-      xMax: width,
-      yMax: yMax,
-      width: width,
-      height: height
+      xMax: right - 1,
+      yMax: bottom - 1,
+      width: right - x,
+      height: bottom - y
     };
   };
 
@@ -375,7 +377,7 @@ var Windy = function(params) {
     return [xy.x, xy.y];
   };
 
-  var interpolateField = function(grid, bounds, extent, callback) {
+  var interpolateField = function(grid, bounds, extent, hole, callback) {
     const generation = fieldGeneration;
     let step = Math.max(2, Math.ceil(Math.sqrt(bounds.width * bounds.height / 250000)));
     while (Math.ceil(bounds.width / step) * Math.ceil(bounds.height / step) > 250000) step++;
@@ -389,6 +391,7 @@ var Windy = function(params) {
     function interpolateColumn(x) {
       var column = [];
       for (var y = bounds.y; y <= bounds.yMax; y += step) {
+        if (hole && x >= hole[0] && x < hole[2] && y >= hole[1] && y < hole[3]) continue;
         var coord = invert(x, y);
         if (coord) {
           var λ = coord[0],
@@ -409,7 +412,7 @@ var Windy = function(params) {
     (function batchInterpolate() {
       if (generation !== fieldGeneration) return;
       var start = Date.now();
-      while (x < bounds.width) {
+      while (x <= bounds.xMax) {
         interpolateColumn(x);
         x += step;
         if (Date.now() - start > 12) {
@@ -422,7 +425,7 @@ var Windy = function(params) {
   };
 
   var animationLoop;
-  var animate = function(bounds, field) {
+  var animate = function(bounds, field, area, hole) {
     function windIntensityColorScale(min, max) {
       colorScale.indexFor = function(m) {
         if (params.colorIndex) return params.colorIndex(m);
@@ -508,7 +511,11 @@ var Windy = function(params) {
     let firstDraw = true;
 
     function draw() {
-      if (firstDraw) g.clearRect(bounds.x, bounds.y, bounds.width, bounds.height);
+      if (firstDraw) g.clearRect(0, 0, params.canvas.width, params.canvas.height);
+      if (area) {
+        g.save();
+        clipWindCanvas(g, area, hole);
+      }
       // Fade existing particle trails.
       var prev = "lighter";
       g.globalCompositeOperation = "destination-in";
@@ -530,6 +537,7 @@ var Windy = function(params) {
           g.stroke();
         }
       });
+      if (area) g.restore();
       if (firstDraw) { firstDraw = false; params.onFrameReady?.(); }
     }
 
@@ -559,6 +567,20 @@ var Windy = function(params) {
     stop();
     statistics.fieldReady = false;
     statistics.fieldVectors = 0;
+    statistics.particles = 0;
+
+    let area, hole;
+    if (params.excludeBounds) {
+      const gridBounds = windGridBounds(gridData[0]?.header);
+      const viewport = [0, 0, width, height];
+      if (gridBounds) area = intersectCanvasRects(viewport, projectWindBounds(params.map, gridBounds));
+      if (area) hole = intersectCanvasRects(area, projectWindBounds(params.map, params.excludeBounds));
+      if (!area || hole?.every((value, i) => value === area[i])) {
+        params.canvas.getContext('2d').clearRect(0, 0, width, height);
+        return;
+      }
+      bounds = [[area[0], area[1]], [area[2], area[3]]];
+    }
 
     // build grid
     buildGrid(gridData, function(grid) {
@@ -567,11 +589,12 @@ var Windy = function(params) {
         grid,
         buildBounds(bounds, width, height),
         mapBounds,
+        hole,
         function(bounds, field) {
           // animate the canvas with random points
           windy.field = field;
           statistics.fieldReady = true;
-          animate(bounds, field);
+          animate(bounds, field, area, hole);
         }
       );
     });

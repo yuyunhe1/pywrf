@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 import math
 import os
@@ -11,11 +13,13 @@ from time import monotonic
 import numpy as np
 
 from .cost_evaluator import cost_config_from_thresholds
+from .forecast_store import LazyArray
 from .departure_windows import Interval, _cell_visits, _complement, _merge
 from .planning_control import checkpoint
 from .planning_limits import memory_pressure
 from .planning_objective import edge_objective
-from .grid_coverage import occupancy_spans, shear_contacts, boundary_contacts, SPATIAL_RISK_MODEL
+from .risk_batch import BatchRisk, MIN_EDGE_CONTACTS
+from .grid_coverage import axes, occupancy_spans, shear_contacts, boundary_contacts, SPATIAL_RISK_MODEL
 from .route_service import haversine_km
 from .wind_time import frame_time, frame_boundaries, WIND_TIME_STEP_SECONDS as STEP
 from .wrf_timeline import bracket
@@ -46,6 +50,8 @@ class LocalEdge:
     spans: tuple
     contacts: tuple
     shear: tuple
+    last_check: tuple | None = None
+    last_cost: tuple | None = None
 
     def allowed(self, departure):
         return self.weather.allowed(self, departure)
@@ -56,6 +62,7 @@ class LocalWeather:
         if not dataset.frames:
             raise ValueError(dataset.error or "缺少小时风场")
         self.dataset, self.request, self.grid = dataset, request, dataset.frames[0][1]
+        self.axes = axes(self.grid)
         self.speed = request.average_ground_speed_mps
         if request.minimize_distance_under_peak:
             config = {'weights': dict(alpha_distance=1., beta_wind=0., gamma_headwind=0.,
@@ -78,31 +85,63 @@ class LocalWeather:
                           full_field_load_seconds=0., full_field_hours_loaded=0, full_field_queries=0)
         if self.loading_mode == "full":
             self._load_full_fields()
+        self.batch = BatchRisk(dataset, self.full_fields, self.config) if self.loading_mode == "full" else None
 
     def _load_full_fields(self):
-        """Materialize every native U/V cell at this height for all pinned hours.
-
-        Keep the immutable source descriptors for subprocess transport and
-        replay. These private, read-only arrays are task-owned, not map crops.
-        """
+        """Open the same immutable mmap files in the coordinator and both workers."""
         began = monotonic()
-        for _, grid in self.dataset.frames:
+
+        def load(grid):
             checkpoint()
             if memory_pressure():
                 raise MemoryError("完整风场加载达到可用内存余量限制")
             shape = (len(grid.lats), len(grid.lons))
             try:
-                u = np.array(grid.u, dtype=float, copy=True)
-                checkpoint()
-                v = np.array(grid.v, dtype=float, copy=True)
+                fields = []
+                shared = 0
+                for component in (grid.u, grid.v):
+                    checkpoint()
+                    array = component.product.array(component.variable) if isinstance(component, LazyArray) else component
+                    if isinstance(array, np.memmap) and array.mode == "r":
+                        fields.append(array)
+                        shared += array.nbytes
+                    else:
+                        fields.append(np.array(array, dtype=float, copy=True))
+                u, v = fields
                 if u.shape != shape or v.shape != shape:
                     raise ValueError("预报变量维度不一致")
             except (OSError, ValueError, KeyError, EOFError) as exc:
-                self.failures.add(f"{grid.valid_time}: {exc}")
-                self.stats["data_failures"] += 1
                 u, v = np.full(shape, np.nan), np.full(shape, np.nan)
+                return grid, u, v, 0, str(exc)
+            error = grid.u.product.error if isinstance(grid.u, LazyArray) else None
+            return grid, u, v, shared, error
+
+        grids = [grid for _, grid in self.dataset.frames]
+        # Only compressed, independent native WRF frames benefit from concurrent decode.
+        # Submit one small group at a time so owner cancellation releases work promptly.
+        def cold(grid):
+            return isinstance(grid.u, LazyArray) and not grid.u.product.ready and not (
+                grid.u.product.directory / "grid.json").is_file()
+
+        def fields():
+            if self.dataset.source != "wrf" or not any(cold(grid) for grid in grids):
+                yield from map(load, grids)
+                return
+            with ThreadPoolExecutor(max_workers=3, thread_name_prefix="wrf-frame") as pool:
+                for index in range(0, len(grids), 3):
+                    checkpoint()
+                    futures = [pool.submit(copy_context().run, load, grid) for grid in grids[index:index + 3]]
+                    for future in futures:
+                        yield future.result()
+
+        self.stats["shared_mmap_bytes"] = 0
+        for grid, u, v, shared, error in fields():
+            if error:
+                self.failures.add(f"{grid.valid_time}: {error}")
+                self.stats["data_failures"] += 1
             u.flags.writeable = v.flags.writeable = False
             self.full_fields[grid.valid_time] = (u, v)
+            self.stats["shared_mmap_bytes"] += shared
             self.stats["full_field_hours_loaded"] += 1
             self.stats["full_field_spatial_cells"] += u.size
             self.stats["full_field_vector_values"] += u.size + v.size
@@ -202,9 +241,9 @@ class LocalWeather:
         key = a, b
         if key not in self.edges:
             distance = haversine_km(a, b)
-            visits = tuple(_cell_visits([a, b], self.grid, self.speed))
+            visits = tuple(_cell_visits([a, b], self.grid, self.speed, self.axes))
             self.edges[key] = LocalEdge(self, key, distance, distance * 1000 / self.speed, visits,
-                occupancy_spans(visits), boundary_contacts([a,b], self.grid, self.speed), shear_contacts(visits))
+                occupancy_spans(visits), boundary_contacts([a,b], self.grid, self.speed, self.axes), shear_contacts(visits))
             if len(self.edges) > 60000:
                 self.edges.popitem(last=False)
         return self.edges[key]
@@ -255,10 +294,24 @@ class LocalWeather:
                                               item.left_closed, item.right_closed))
         return _complement(domain, forbidden)
 
-    def allowed(self, edge, departure):
+    def allowed(self, edge, departure, *, scalar=False):
+        # Many retimed candidate prefixes are identical in geometry AND time.
+        # Keep one exact timestamp per edge. A different arrival is evaluated anew.
+        cached = edge.last_check
+        if not scalar and cached is not None and cached[0] == departure:
+            return cached[1]
+        allowed = self._edge_allowed(edge, departure, scalar)
+        if not scalar:
+            edge.last_check = (departure, allowed)
+        return allowed
+
+    def _edge_allowed(self, edge, departure, scalar):
         # Avoid constructing interval unions for exact forward queries.
         if departure < self.dataset.frames[0][0] or departure + edge.duration > self.dataset.frames[-1][0]:
             return False
+        if (not scalar and self.batch and self.batch.mode != "scalar"
+                and len(edge.visits) + len(edge.shear) >= MIN_EDGE_CONTACTS):
+            return self.batch.allowed(self, edge, departure)
         for visit in edge.visits:
             cell = (visit.row, visit.col)
             begin, end = departure + visit.enter, departure + visit.leave
@@ -272,20 +325,30 @@ class LocalWeather:
                     return False
         return True
 
-    def cost(self, edge, departure):
+    def cost(self, edge, departure, *, scalar=False):
         if self.request.minimize_distance_under_peak:
             return edge.distance_km
-        return edge_objective(edge, departure, self.vector, self.config)
+        cached = edge.last_cost
+        if not scalar and cached is not None and cached[0] == departure:
+            return cached[1]
+        if (not scalar and self.batch and self.batch.mode != "scalar"
+                and len(edge.spans) + len(edge.contacts) >= MIN_EDGE_CONTACTS):
+            value = self.batch.cost(edge, departure)
+        else:
+            value = edge_objective(edge, departure, self.vector, self.config)
+        if not scalar:
+            edge.last_cost = (departure, value)
+        return value
 
-    def route_cost(self, points, *, require_allowed=True):
+    def route_cost(self, points, *, require_allowed=True, scalar=False):
         if not preserves_waypoints(points, self.request.required_waypoints):
             return math.inf
         stamp, costs = self.request.departure_at.timestamp(), []
         for a, b in zip(points, points[1:]):
             edge = self.edge(a, b)
-            if require_allowed and not edge.allowed(stamp):
+            if require_allowed and not self.allowed(edge, stamp, scalar=scalar):
                 return math.inf
-            costs.append(self.cost(edge, stamp))
+            costs.append(self.cost(edge, stamp, scalar=scalar))
             stamp += edge.duration
         return math.fsum(costs)
 
@@ -307,6 +370,7 @@ class LocalWeather:
 
     def diagnostics(self):
         return {**self.stats, "weather_loading_mode": self.loading_mode,
+                "risk_batch": self.batch.stats.copy() if self.batch else None,
                 "wind_time_model":self.dataset.time_model,"forecast_frame_count":len(self.dataset.frames),
                 "spatial_risk_model": SPATIAL_RISK_MODEL,
                 "grid_shape": [len(self.grid.lats), len(self.grid.lons)],

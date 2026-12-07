@@ -1,4 +1,5 @@
 import math
+from unittest.mock import patch
 from app.route_refinement import RouteRefiner, cycle_proposals, shape_quality
 from test_temporal_routing import dataset, request, BASE
 from app.local_weather import LocalWeather
@@ -12,6 +13,29 @@ class ProbeWeather:
 
     def route_cost(self, points):
         return self.evaluate(points)
+
+
+def test_final_cycle_scan_depends_on_accepted_geometry_changes():
+    points=[(0.,0.),(.05,0.),(.1,0.),(.2,.1)]
+    shorter=[points[0],*points[2:]]
+    for allow_change in (False,True):
+        def evaluate(candidate):
+            if candidate==points: return 2.
+            if allow_change and candidate==shorter: return 1.
+            return math.inf
+        with patch("app.route_refinement.cycle_proposals",wraps=cycle_proposals) as scans:
+            actual,cost,stats=RouteRefiner(ProbeWeather(evaluate),points).finish()
+        assert actual==(shorter if allow_change else points)
+        assert scans.call_count==stats["cycle_scans"]==(2 if allow_change else 1)
+        assert stats["cycle_rescans_saved"]==int(not allow_change)
+        assert stats["after"]==shape_quality(actual) and cost==evaluate(actual)
+
+
+def test_two_point_geometry_is_measured_once():
+    points=[(0.,0.),(.2,.1)]
+    with patch("app.route_refinement.shape_quality",wraps=shape_quality) as measure:
+        actual,_,stats=RouteRefiner(ProbeWeather(lambda _:1.),points).finish()
+    assert actual==points and measure.call_count==1 and stats["cycle_scans"]==0
 
 
 def test_safe_loop_is_removed_even_if_original_objective_increases():

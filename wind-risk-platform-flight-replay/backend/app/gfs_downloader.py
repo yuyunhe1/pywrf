@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .gfs_provider import REPOSITORY_ROOT
+from .gfs_provider import REPOSITORY_ROOT, managed_data_dir
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
 FALSE_VALUES = {"0", "false", "no", "off"}
@@ -78,11 +78,11 @@ def check_interval_seconds() -> int:
 
 
 def output_dir() -> Path:
-    return Path(os.getenv("GFS_REALTIME_DOWNLOAD_DIR", str(REPOSITORY_ROOT / "data" / "gfs_hourly_windcheck"))).expanduser()
+    return managed_data_dir()
 
 
 def log_dir() -> Path:
-    return Path(os.getenv("GFS_REALTIME_LOG_DIR", str(REPOSITORY_ROOT / "data" / "gfs_download_logs"))).expanduser()
+    return Path(os.getenv("GFS_REALTIME_LOG_DIR", str(managed_data_dir().parent / "gfs_download_logs"))).expanduser()
 
 
 def downloader_script() -> Path:
@@ -99,12 +99,13 @@ def _build_command() -> list[str]:
         os.getenv("GFS_DOWNLOADER_PYTHON", sys.executable),
         str(downloader_script()),
         "realtime",
+        "--latest-complete",
         "--output-dir",
         str(output_dir()),
         "--start-fhour",
         str(_env_int("GFS_REALTIME_START_FHOUR", 1)),
         "--end-fhour",
-        str(_env_int("GFS_REALTIME_END_FHOUR", 12)),
+        str(_env_int("GFS_REALTIME_END_FHOUR", 36)),
         "--cycle-count",
         str(_env_int("GFS_REALTIME_CYCLE_COUNT", 1)),
         "--delay-hours",
@@ -129,7 +130,7 @@ def _build_command() -> list[str]:
         ])
     if _env_bool("GFS_REALTIME_WIND_MAP_ONLY", False):
         command.append("--wind-map-only")
-    if not _env_bool("GFS_REALTIME_FALLBACK_PREVIOUS_CYCLE", True):
+    if not _env_bool("GFS_REALTIME_FALLBACK_PREVIOUS_CYCLE", False):
         command.append("--no-fallback-previous-cycle")
     if not _env_bool("GFS_REALTIME_PROBE_F001", True):
         command.append("--no-probe-f001")

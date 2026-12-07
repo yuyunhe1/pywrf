@@ -50,7 +50,7 @@ def test_backend_defaults_request_hourly_wind_and_height_only(monkeypatch):
     assert {key for key in query if key.startswith("var_")} == {"var_UGRD", "var_VGRD", "var_HGT"}
     pressures = {
         1000, 975, 950, 925, 900, 850, 800, 750, 700, 650, 600,
-        550, 500, 450, 400, 350, 300, 250, 200, 150, 100, 50,
+        550, 500, 450, 400, 350, 300, 250, 200, 150,
     }
     assert {int(level[:-3]) for level in levels if level[:-3].isdigit() and level.endswith("_mb")} == pressures
     assert "surface" in levels  # HGT:surface is needed for AGL interpolation.
@@ -63,8 +63,8 @@ def test_backend_defaults_request_hourly_wind_and_height_only(monkeypatch):
     assert requested_bbox == frontend_bbox == [73, 18, 135, 54]
     assert "subregion" in query
     assert args.subregion and not args.global_region
-    assert (args.start_fhour, args.end_fhour, args.cycle_count) == (1, 12, 1)
-    assert args.fallback_previous_cycle and args.probe_f001
+    assert (args.start_fhour, args.end_fhour, args.cycle_count) == (1, 36, 1)
+    assert args.latest_complete and not args.fallback_previous_cycle
 
 
 @pytest.mark.parametrize(
@@ -236,6 +236,7 @@ def test_provider_prefers_china_file_over_existing_global_and_point(monkeypatch,
 
     for region in ("point", "global", "china"):
         (tmp_path / f"1010_gfs_20261010_00z_f001_{region}_windcheck.grib2").touch()
+    monkeypatch.setenv("GFS_REALTIME_DOWNLOAD_DIR", str(tmp_path / "managed"))
     monkeypatch.setattr(gfs_provider, "configured_data_dirs", lambda: (tmp_path,))
     gfs_provider.refresh_file_index()
     try:
@@ -244,3 +245,26 @@ def test_provider_prefers_china_file_over_existing_global_and_point(monkeypatch,
         assert "_china_" in files[0].path.name
     finally:
         gfs_provider.refresh_file_index()
+
+def test_retention_uses_cycle_utc_and_owns_only_managed_batches(tmp_path):
+    from datetime import timedelta
+    tmp_path = tmp_path / "managed"
+    tmp_path.mkdir()
+    for name in ("2026100300", "2026100306", "2026100100"):
+        folder = tmp_path / name
+        folder.mkdir()
+        if name != "2026100100":
+            (folder / ".v2-hourly").write_text(name)
+    downloader.prune_managed_cycles(tmp_path, CYCLE + timedelta(hours=6))
+    assert {p.name for p in tmp_path.iterdir()} == {"2026100306", "2026100100"}
+
+
+def test_incomplete_batch_never_replaces_published_cycle(tmp_path, monkeypatch):
+    args = make_args(tmp_path / "cycles")
+    args.latest_complete = True
+    args.end_fhour = 2
+    monkeypatch.setattr(downloader, "latest_complete_cycle", lambda *a: CYCLE)
+    monkeypatch.setattr(downloader, "sync_target", lambda *a, **kw: "failed" if a[2] == 2 else "downloaded_preferred")
+    with pytest.raises(RuntimeError, match="F002"):
+        downloader.sync_complete_cycle(args)
+    assert not list((tmp_path / "cycles").iterdir())

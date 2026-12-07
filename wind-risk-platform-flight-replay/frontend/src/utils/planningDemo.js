@@ -1,6 +1,5 @@
 import { frameBracket, interpolateWindFrames } from './flightReplay.js'
 import { assessRouteQuality, isDisplayableRoute } from './routeQuality.js'
-import { acceptsRangeRevision } from './departureRange.js'
 
 const frameMs = 600000
 const radians = value => value * Math.PI / 180
@@ -32,7 +31,7 @@ const sameSegment = (a, b) => Math.abs(a.begin - b.begin) < .001 && Math.abs(a.e
 // Keep it stable until the normal stage/final callbacks select an improvement.
 export const isPlanningDemoCandidate = result => {
   const profile = result?.flight_profile
-  return Boolean(!result?.v3 && !result?.reference_route && !result?.wind_shear_fallback && !result?.endpoint_hard_block
+  return Boolean(result?.mode !== 'departure_range' && !result?.v3 && !result?.reference_route && !result?.wind_shear_fallback && !result?.endpoint_hard_block
     && result?.analysis?.navigation_allowed === true && result?.time_aware && result.points?.length >= 2
     && result.dataset_id && profile?.dataset_id === result.dataset_id && profile.level === result.level
     && profile.departure_at === result.departure_at && profile.analysis?.samples?.length >= 2 && isDisplayableRoute(result))
@@ -60,9 +59,9 @@ export const createFirstFeasibleFlight = ({ isCurrent, stopPreview, publish, pla
   }
 }
 
-// Compare during the animation, then freeze the server's latest verified
-// incumbent. A revision redraws only from its first changed ten-minute leg.
-export const createAnimatedPlanningFlight = ({ isCurrent, show, stopPreview, publish, play, compareDepartureRange = false, onFinishError = () => {} }) => {
+// Only a complete result can become the saved/replayed best. Earlier
+// improvements delivered in the same poll are for the blue-line animation.
+export const createAnimatedPlanningFlight = ({ isCurrent, show, stopPreview, publish, play, onFinishError = () => {} }) => {
   let best, signature, identity, terminal = false, drawn = false, closed = false, finish, requested = false
   let resolveDone
   const done = new Promise(resolve => { resolveDone = resolve })
@@ -72,30 +71,46 @@ export const createAnimatedPlanningFlight = ({ isCurrent, show, stopPreview, pub
     stopPreview(); publish(best); play(); resolveDone(best)
   }
   const requestFinish = () => {
-    if (compareDepartureRange) return
     if (requested || terminal || !finish || !drawn || !best || !isCurrent()) return
-    requested = true
-    void Promise.resolve().then(finish).catch(onFinishError)
+    const completedSignature = signature
+    void Promise.resolve().then(() => {
+      if (requested || closed || terminal || !isCurrent() || !drawn || signature !== completedSignature) return
+      requested = true
+      return finish()
+    }).catch(onFinishError)
   }
-  const receive = result => {
+  const identityOf = result => JSON.stringify([result.dataset_id, result.departure_at,
+    result.level, result.average_ground_speed_mps])
+  const geometryOf = result => JSON.stringify([result.points, result.departure_at])
+  const worse = (candidate, previous) => Number.isFinite(previous?.objective_cost) && Number.isFinite(candidate.objective_cost)
+    && candidate.objective_cost > previous.objective_cost + 1e-9
+  const drawRoute = (result, geometry) => {
+    if (signature === geometry) return
+    signature = geometry; drawn = false
+    if (show(result, { restart: true }) === false) { drawn = true; requestFinish() }
+  }
+  const receive = (result, updates = [], animate = true) => {
     if (closed || !isCurrent() || !isPlanningDemoCandidate(result)) return false
-    const key = JSON.stringify([result.dataset_id, compareDepartureRange ? result.departure_start_at : result.departure_at, result.level, result.average_ground_speed_mps])
+    const key = identityOf(result)
     if (identity && identity !== key) return false
-    if (compareDepartureRange ? !acceptsRangeRevision(best, result)
-      : Number.isFinite(best?.objective_cost) && Number.isFinite(result.objective_cost) && result.objective_cost > best.objective_cost + 1e-9) return false
+    if (worse(result, best)) return false
+    let previous = best
     identity = key; best = result
-    if (compareDepartureRange) publish(result)
-    const next = JSON.stringify([result.points, result.departure_at])
-    if (next !== signature) {
-      signature = next; drawn = false
-      if (show(result, { replaceInvalid: true }) === false) { drawn = true; requestFinish() }
+    if (!animate) return true
+    const next = geometryOf(result)
+    if (signature !== next) {
+      for (const update of updates) {
+        if (!isPlanningDemoCandidate(update) || identityOf(update) !== key || worse(update, previous) || worse(result, update)) continue
+        drawRoute(update, geometryOf(update))
+        previous = update
+      }
     }
+    drawRoute(result, next)
     complete()
     return true
   }
   return {
     receive, done,
-    invalidate() { if (!closed) { best=undefined; signature=undefined; drawn=false; stopPreview() } },
     get hasCandidate() { return Boolean(best) },
     registerFinish(callback) { finish = callback; requestFinish() },
     drawn() { drawn = true; requestFinish(); complete() },
@@ -106,8 +121,9 @@ export const createAnimatedPlanningFlight = ({ isCurrent, show, stopPreview, pub
       else complete()
       return done
     },
-    cancel({ retain = false } = {}) {
+    cancel({ retain = false, result } = {}) {
       if (closed) return
+      if (retain && result) receive(result, [], false)
       closed = true
       stopPreview()
       if (retain && best && isCurrent()) publish(best)
@@ -186,10 +202,10 @@ export const planningDemoGeometry = result => {
     const at = new Date(Math.floor((start + begin * 1000) / frameMs) * frameMs).toISOString()
     return { begin, end, at, points: geometry }
   })
-  return { points, segments, profile, identity: JSON.stringify([profile.dataset_id, profile.departure_at, profile.level, speed, points]) }
+  return { points, segments, profile, verified: isPlanningDemoCandidate(result), identity: JSON.stringify([profile.dataset_id, profile.departure_at, profile.level, speed, points]) }
 }
 
-const initial = () => ({ active: false, completed: false, loading: false, points: [], index: -1,
+const initial = () => ({ active: false, completed: false, loading: false, verifiedVisible: false, points: [], index: -1,
   profile: null, seconds: 0, error: '', mapWind: null, mapHeatmap: null, mapTime: null, mapKey: null,
   pendingMapWind: null, pendingMapHeatmap: null, pendingMapKey: null })
 
@@ -198,6 +214,7 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
   onError = () => {}, onComplete, setTimer = setTimeout, clearTimer = clearTimeout, holdMs = 2000, requireMapReady = true }) => {
   let state = initial(), context, controller, timer, pending, prefetch, queued, generation = 0, sequence = 0
   let disposed = false, dismissed = false
+  const redraws = []
   const waiting = new Map()
   const emit = changes => { state = { ...state, ...changes }; if (!disposed) onChange(state) }
   const abort = () => {
@@ -240,11 +257,14 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
     const { index, key, data } = pending
     pending = undefined
     const complete = index === context.segments.length - 1
-    emit({ index, points: prefix(index), seconds: context.segments[index].end, completed: complete, loading: false,
+    emit({ index, points: prefix(index), verifiedVisible: context.verified, seconds: context.segments[index].end, completed: complete, loading: false,
       mapWind: data.wind, mapHeatmap: data.heatmap, mapTime: context.segments[index].at, mapKey: key,
       pendingMapWind: null, pendingMapHeatmap: null, pendingMapKey: null })
-    if (!complete || onComplete) timer = setTimer(() => {
+    const current = generation
+    if (!complete || onComplete || redraws.length) timer = setTimer(() => {
+      if (generation !== current) return
       timer = undefined
+      if (redraws.length) { startAt(redraws.shift(), 0, true); return }
       if (queued) { const next = queued; queued = undefined; apply(next, true); return }
       if (state.index + 1 < context.segments.length) void advance(state.index + 1)
       else onComplete?.()
@@ -268,10 +288,19 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
       if (!requireMapReady) commit()
     } catch (error) {
       if (disposed || generation !== current || dismissed) return
+      if (redraws.length) { startAt(redraws.shift(), 0, true); return }
       pending = undefined
       emit({ loading: false, error: '分段风场加载失败，可重试或查看完整航线。', pendingMapKey: null, pendingMapWind: null, pendingMapHeatmap: null })
       onError(error)
     }
+  }
+  const startAt = (next, index, clearLine = false) => {
+    abort(); context = next; controller = new AbortController()
+    emit({ active: true, completed: false, verifiedVisible: false, profile: next.profile, loading: true, error: '',
+      ...(clearLine ? { points: [], seconds: 0, index: -1 } : {}),
+      pendingMapKey: null, pendingMapWind: null, pendingMapHeatmap: null })
+    void advance(index)
+    return true
   }
   const apply = (next, atBoundary = false) => {
       let common = 0
@@ -282,30 +311,36 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
       if (context && common === context.segments.length && next.segments.length > common) {
         const wasComplete = state.completed
         context = next
-        emit({ profile: next.profile, completed: false })
+        emit({ profile: next.profile, completed: false, verifiedVisible: next.verified && state.index >= 0 })
         if ((wasComplete || atBoundary) && !pending && !timer) void advance(state.index + 1)
         return true
       }
       const target = Math.min(Math.max(0, state.index + 1), common, next.segments.length - 1)
-      abort(); context = next; controller = new AbortController()
-      emit({ active: true, completed: false, profile: next.profile, loading: true, error: '',
-        pendingMapKey: null, pendingMapWind: null, pendingMapHeatmap: null })
-      void advance(target)
-      return true
+      return startAt(next, target)
   }
   return {
-    show(result, { replaceInvalid = false } = {}) {
+    show(result, { replaceInvalid = false, restart = false } = {}) {
       if (disposed || dismissed) return false
       let next
       try { next = planningDemoGeometry(result) } catch (error) { this.dismiss(); onError(error); return false }
-      if (next.identity === context?.identity) { context = next; emit({ profile: next.profile }); return true }
+      if (restart) {
+        if (next.identity === (redraws.at(-1) || context)?.identity) return true
+        // Even a burst of revisions gets one visible leg per verified path.
+        // Once a leg is visible, an improvement interrupts the old path.
+        if (context?.verified && !state.error && (state.index < 0 || redraws.length)) {
+          redraws.push(next)
+          return true
+        }
+        return startAt(next, 0, true)
+      }
+      if (next.identity === context?.identity) { context = next; emit({ profile: next.profile, verifiedVisible: next.verified && state.index >= 0 }); return true }
       if (context && !replaceInvalid && !extendsPath(context.points, next.points)) return false
       if (context && replaceInvalid && (timer || pending || state.loading)) { queued = next; return true }
       return apply(next)
     },
     acknowledgeMap(key) { if (key && key === pending?.key && !dismissed) commit() },
     retry() { if (state.active && state.error) void advance(Math.min(state.index + 1, context.segments.length - 1)) },
-    dismiss() { abort(); dismissed = true; context = undefined; emit(initial()) },
+    dismiss() { abort(); redraws.length = 0; dismissed = true; context = undefined; emit(initial()) },
     reset() { this.dismiss(); dismissed = false },
     dispose() { this.dismiss(); disposed = true },
   }

@@ -1,12 +1,14 @@
 """Small SQLite repository for saved route plans."""
 from __future__ import annotations
 import json
+import os
+from contextlib import nullcontext
 import sqlite3
 import uuid
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parents[1] / "routes.sqlite3"
+DB_PATH = Path(os.getenv("ROUTE_DB_PATH", Path(__file__).resolve().parents[1] / "routes.sqlite3"))
 
 def _connect():
     connection = sqlite3.connect(DB_PATH)
@@ -46,13 +48,15 @@ def list_routes():
 def get_route(route_id):
     with _connect() as db: return _row(db.execute("SELECT * FROM routes WHERE route_id=?", (route_id,)).fetchone())
 
-def save_route(payload, route_id=None):
+def save_route(payload, route_id=None, *, transaction=None, preserve_times=False):
     now = datetime.now(timezone.utc).isoformat()
     route_id = route_id or str(uuid.uuid4())
-    with _connect() as db:
+    with (nullcontext(transaction) if transaction is not None else _connect()) as db:
         exists = db.execute("SELECT created_at FROM routes WHERE route_id=?", (route_id,)).fetchone()
         if route_id and exists is None and payload.get("_update"): return None
         created = exists["created_at"] if exists else now
+        if preserve_times:
+            created, now = payload["created_at"], payload["updated_at"]
         db.execute(
             "INSERT OR REPLACE INTO routes (route_id, name, start_json, end_json, points_json, level, cycle, forecast_hour, created_at, updated_at, mission_items_json, v3_json, source, forecast_minutes, valid_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -73,7 +77,7 @@ def save_route(payload, route_id=None):
                 payload.get('valid_time'),
             ),
         )
-    return get_route(route_id)
+        return _row(db.execute("SELECT * FROM routes WHERE route_id=?", (route_id,)).fetchone())
 
 def update_route_name(route_id, name):
     payload = get_route(route_id)

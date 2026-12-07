@@ -5,10 +5,10 @@ import ElPopover from 'element-plus/es/components/popover/index'
 import ElSelect, { ElOption } from 'element-plus/es/components/select/index'
 import ElTable, { ElTableColumn } from 'element-plus/es/components/table/index'
 import 'element-plus/dist/index.css'
-import App from './App.vue'
+import Entry from './Entry.vue'
 import './style.css'
 import './workspace.css'
 
-const app = createApp(App)
+const app = createApp(Entry)
 for (const component of [ElButton, ElDialog, ElOption, ElPopover, ElSelect, ElTable, ElTableColumn]) app.use(component)
 app.mount('#app')

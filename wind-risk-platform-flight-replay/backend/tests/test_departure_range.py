@@ -72,7 +72,7 @@ def test_range_validation_and_anchor_derivation():
         with pytest.raises(ValueError): req(**changes)
 
 
-def test_peak_cap_equality_and_danger_remain_distinct():
+def test_peak_cap_equality_and_danger_remain_distinct(monkeypatch):
     data = native(lambda i, u, v: u.fill(2.))
     q = req().model_copy(update={'peak_wind_limit_mps': 2., 'minimize_distance_under_peak': True})
     w = LocalWeather(data, q, build_strategy_cost_config('wind_avoidance'), loading_mode='local')
@@ -82,6 +82,7 @@ def test_peak_cap_equality_and_danger_remain_distinct():
     assert math.isinf(exclusive.route_cost([q.start, q.end]))
     blocked = native(lambda i, u, v: u.fill(7.9))
     assert math.isinf(LocalWeather(blocked, q.model_copy(update={'peak_wind_limit_mps': 8.9}), {}, loading_mode='local').route_cost([q.start, q.end]))
+    monkeypatch.setattr(LocalWeather, '_load_full_fields', lambda _: pytest.fail('a blocked start loaded the full forecast'))
     with planning_scope(monotonic()+2, Event()):
         result=compute_temporal_plan(q.model_copy(update={'peak_wind_limit_exclusive':True}),data,[-1,-1,1,1],0)
     assert result['route_status']=='peak_cap_blocked'

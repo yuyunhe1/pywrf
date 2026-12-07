@@ -4,7 +4,6 @@ import 'leaflet/dist/leaflet.css'
 import 'leaflet-velocity'
 import 'leaflet-velocity/dist/leaflet-velocity.css'
 import { onBeforeUnmount, onMounted, watch, ref, computed } from 'vue'
-import ElTooltip from 'element-plus/es/components/tooltip/index'
 import { createWindSpeedCanvasLayer } from '../layers/WindSpeedCanvasLayer'
 import { getRouteChartSample } from '../utils/routeChartSelection'
 import { formatReplayTime } from '../utils/flightReplay'
@@ -12,12 +11,14 @@ import { createReplayVelocityLayer } from '../layers/ReplayVelocityLayer'
 import { windFeelForRange } from '../utils/windFeel'
 import { mergeSearchCorridors } from '../utils/searchCorridors'
 import { RECOMMENDATION_COLORS } from '../utils/recommendations'
-import { windBandIndex, WIND_BAND_COLORS } from '../utils/windBands.js'
+import { windBandIndex, WIND_BAND_COLORS, WIND_BAND_LABELS } from '../utils/windBands.js'
 import { createFrameRenderGate } from '../utils/frameRenderGate.js'
 
 const props = defineProps({
   wind: Object,
   heatmap: Object,
+  wrfDomain: Array,
+  gfsBackground: Object,
   layers: { type: Object, required: true },
   thresholds: { type: Object, required: true },
   analysis: Object,
@@ -37,12 +38,15 @@ const props = defineProps({
   frameKey: String,
   planningPoints: Array,
 })
-const emit = defineEmits(['point-click', 'route-created', 'zoom-changed', 'drawing-point-add', 'drawing-point-move', 'wind-frame-ready'])
+const emit = defineEmits(['point-click', 'route-created', 'zoom-changed', 'view-change', 'drawing-point-add', 'drawing-point-move', 'wind-frame-ready'])
 const frameGate = createFrameRenderGate((key) => emit('wind-frame-ready', key))
 
 let map
 let heatLayer
-let velocityLayers = []
+let velocityLayer
+let gfsHeatLayer
+let gfsVelocityLayer
+let wrfBoundaryLayer
 let routeGroup
 let searchGroup
 let recommendationGroup
@@ -55,6 +59,7 @@ let draftLine
 let draftOutline
 let drawingModeActive = false
 let restoreDoubleClickZoom = false
+let viewTimer
 
 // WRF/WPS domain center near Wuhu Aerospace Industrial Park, about 10 km x 10 km.
 const CHINA_INITIAL_BOUNDS = [[18.0, 73.0], [54.0, 135.0]]
@@ -97,61 +102,60 @@ const renderRecommendations = () => {
   }
 }
 
+const velocityOptions = (data) => {
+  const thresholds = { ...props.thresholds }
+  return {
+    data, displayValues: false,
+    velocityScale: .007, maxVelocity: thresholds.danger + 5,
+    particleAge: 60, colorScale: [...WIND_BAND_COLORS],
+    colorIndex: speed => windBandIndex(speed, thresholds),
+    visibleBands: [...activeBlocks.value],
+  }
+}
+
 const renderWind = () => {
   if (!map) return
-  const previous = velocityLayers
-  velocityLayers = []
-  if (props.layers.velocity && props.wind?.velocity) {
-    // All grades share one unchanged U/V grid and one projected particle field.
-    const thresholds = { ...props.thresholds }
-    const key = props.frameKey
-    const options = {
-      data: props.wind.velocity, displayValues: false,
-      velocityScale: .007, maxVelocity: thresholds.danger + 5,
-      lineWidth: 4, particleMultiplier: 1 / 400, particleAge: 60,
-      opacity: .98, colorScale: [...WIND_BAND_COLORS],
-      colorIndex: (speed) => windBandIndex(speed, thresholds),
-      visibleBands: [...activeBlocks.value],
-      onFrameReady: () => frameGate.ready(key, 'velocity'),
-    }
-    const existing = previous.find((layer) => layer.flightBandKey === 'shared')
-    const layer = existing || createReplayVelocityLayer(options).addTo(map)
-    if (existing) existing.setOptions(options)
-    layer.flightBandKey = 'shared'
-    velocityLayers.push(layer)
+  if (!props.layers.velocity || !props.wind?.velocity) {
+    velocityLayer?.remove()
+    velocityLayer = null
+    return
   }
-  previous.filter((layer) => !velocityLayers.includes(layer)).forEach((layer) => map.removeLayer(layer))
+  const key = props.frameKey
+  const options = { ...velocityOptions(props.wind.velocity), lineWidth: 4, particleMultiplier: 1 / 400,
+    opacity: .98, onFrameReady: () => frameGate.ready(key, 'velocity') }
+  if (velocityLayer) velocityLayer.setOptions(options)
+  else velocityLayer = createReplayVelocityLayer(options).addTo(map)
 }
 
 const heatBlocks = computed(() => [
-  { min: 0, max: props.thresholds.safe, color: '#00b84b', label: `0-${props.thresholds.safe}` },
-  { min: props.thresholds.safe, max: props.thresholds.notice, color: '#e6a100', label: `${props.thresholds.safe}-${props.thresholds.notice}` },
-  { min: props.thresholds.notice, max: props.thresholds.warning, color: '#e66b00', label: `${props.thresholds.notice}-${props.thresholds.warning}` },
-  { min: props.thresholds.warning, max: props.thresholds.danger, color: '#c21e1f', label: `${props.thresholds.warning}-${props.thresholds.danger}` },
-  { min: props.thresholds.danger, max: Infinity, color: '#6a1b9a', label: `${props.thresholds.danger}+` }
-].map((block) => ({ ...block, feel: windFeelForRange(block.min, block.max) })))
+  { min: 0, max: props.thresholds.safe, label: `0–${props.thresholds.safe}` },
+  { min: props.thresholds.safe, max: props.thresholds.notice, label: `${props.thresholds.safe}–${props.thresholds.notice}` },
+  { min: props.thresholds.notice, max: props.thresholds.warning, label: `${props.thresholds.notice}–${props.thresholds.warning}` },
+  { min: props.thresholds.warning, max: props.thresholds.danger, label: `${props.thresholds.warning}–${props.thresholds.danger}` },
+  { min: props.thresholds.danger, max: Infinity, label: `${props.thresholds.danger}+` },
+].map((block, i) => ({ ...block, name: WIND_BAND_LABELS[i], color: WIND_BAND_COLORS[i], feel: windFeelForRange(block.min, block.max) })))
 const activeBlocks = ref([])
+const hoveredBand = ref(null)
+const focusedBand = ref(null)
+const describedBand = computed(() => hoveredBand.value ?? focusedBand.value)
+const windFeel = computed(() => heatBlocks.value[describedBand.value])
+const dismissWindFeel = () => { hoveredBand.value = focusedBand.value = null }
 
 const toggleBlock = (i) => {
-  const index = activeBlocks.value.indexOf(i)
-  if (index > -1) {
-    activeBlocks.value.splice(index, 1)
-  } else {
-    activeBlocks.value.push(i)
-  }
-  renderHeatmap()
-  renderWind()
+  activeBlocks.value = activeBlocks.value.includes(i)
+    ? activeBlocks.value.filter(index => index !== i) : [...activeBlocks.value, i]
 }
+const showAllBands = () => { activeBlocks.value = [] }
+watch(() => props.layers.heatmap || props.layers.velocity, visible => { if (!visible) dismissWindFeel() })
+
+const filterRanges = computed(() => activeBlocks.value.length
+  ? activeBlocks.value.map(i => [heatBlocks.value[i].min, heatBlocks.value[i].max]) : null)
 
 const renderHeatmap = () => {
   if (!map) return
   if (props.layers.heatmap && props.heatmap?.wind_speed) {
-    let filterRanges = null
-    if (activeBlocks.value.length > 0) {
-      filterRanges = activeBlocks.value.map(i => [heatBlocks.value[i].min, heatBlocks.value[i].max])
-    }
     const options = {
-      filterRanges,
+      filterRanges: filterRanges.value,
       windVelocity: props.wind?.velocity,
       thresholds: props.thresholds,
       showMutation: props.layers.mutation
@@ -166,83 +170,120 @@ const renderHeatmap = () => {
   }
 }
 
+const renderGfsBackground = () => {
+  if (!map) return
+  const fields = props.wrfDomain && props.gfsBackground?.fields
+  if (props.layers.heatmap && fields?.heatmap?.wind_speed) {
+    const options = { pane: 'gfsHeatPane', opacity: .37, excludeBounds: props.wrfDomain, filterRanges: filterRanges.value }
+    if (gfsHeatLayer) gfsHeatLayer.setData(fields.heatmap.wind_speed, options)
+    else gfsHeatLayer = createWindSpeedCanvasLayer(fields.heatmap.wind_speed, options).addTo(map)
+  } else {
+    gfsHeatLayer?.remove()
+    gfsHeatLayer = null
+  }
+
+  if (props.layers.velocity && fields?.wind?.velocity) {
+    const options = { ...velocityOptions(fields.wind.velocity), paneName: 'gfsVelocityPane', excludeBounds: props.wrfDomain,
+      lineWidth: 2.5, particleMultiplier: 1 / 750, frameRate: 10, opacity: .73 }
+    if (gfsVelocityLayer) gfsVelocityLayer.setOptions(options)
+    else gfsVelocityLayer = createReplayVelocityLayer(options).addTo(map)
+  } else {
+    gfsVelocityLayer?.remove()
+    gfsVelocityLayer = null
+  }
+}
+
+const renderWrfBoundary = () => {
+  if (!map) return
+  wrfBoundaryLayer?.remove()
+  wrfBoundaryLayer = null
+  if (!props.wrfDomain || !(props.layers.velocity || props.layers.heatmap)) return
+  const [west, south, east, north] = props.wrfDomain
+  const bounds = [[south, west], [north, east]]
+  const style = { pane: 'wrfBoundaryPane', dashArray: '7 6', lineCap: 'butt', fill: false, interactive: false }
+  wrfBoundaryLayer = L.layerGroup([
+    L.rectangle(bounds, { ...style, color: '#162b37', weight: 4, opacity: .85 }),
+    L.rectangle(bounds, { ...style, color: '#ffe0a3', weight: 2, opacity: .98 }),
+  ]).addTo(map)
+}
+
+const gfsValidTime = computed(() => props.gfsBackground?.fields?.wind.metadata.valid_time)
+const gfsTimeLabel = computed(() => gfsValidTime.value && new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+}).format(Date.parse(gfsValidTime.value)))
+
+const endpoints = new Map()
+let routeLine, routeOutline, lastGeometry, lastEvents
+const eventMarkers = []
+
+function updateEndpoint(label, text, sample, color) {
+  const pair = text?.split(',').slice(0,2).map(Number)
+  const point = pair?.length === 2 && pair.every(Number.isFinite) ? [pair[1],pair[0]] : sample && [sample.lat,sample.lon]
+  const marker = endpoints.get(label)
+  if (!point) {
+    if (marker) { routeGroup.removeLayer(marker); endpoints.delete(label) }
+  } else if (marker) {
+    if (!marker.getLatLng().equals(point)) marker.setLatLng(point)
+  } else {
+    endpoints.set(label,L.circleMarker(point,{radius:6,fillColor:color,color:'#fff',weight:2,opacity:1,fillOpacity:1})
+      .bindTooltip(label,{permanent:true,direction:'right'}).addTo(routeGroup))
+  }
+}
+
 const renderRoute = () => {
   if (!map) return
-  routeGroup.clearLayers()
-  if (props.customDrawing?.active) return
+  const drawing = props.customDrawing?.active
+  const demo = Array.isArray(props.planningPoints)
+  const points = props.planner?.points
+  const samples = demo ? props.flightProfile?.analysis?.samples : props.analysis?.samples
+  const fallback = index => samples?.length >= 2 ? samples.at(index) : points?.length >= 2
+    ? {lon:points.at(index)[0],lat:points.at(index)[1]} : null
+  updateEndpoint('起点',!drawing && props.planner?.startText || '',!drawing && fallback(0),'#44d7b6')
+  updateEndpoint('终点',!drawing && props.planner?.endText || '',!drawing && fallback(-1),'#ea5455')
 
-  const parsePointSafely = (text) => {
-    if (!text) return null
-    const parts = text.split(',')
-    if (parts.length < 2) return null
-    const lon = Number(parts[0])
-    const lat = Number(parts[1])
-    return Number.isFinite(lon) && Number.isFinite(lat) ? { lon, lat } : null
+  let geometry
+  if (!drawing && props.layers.route && (!props.recommendationPreview || points?.length)) {
+    if (demo) geometry = props.planningPoints
+    else if ((props.flightMode || props.recommendationPreview) && points?.length) geometry = points
+    else geometry = samples?.length ? samples : points
   }
-  const addEndpointMarker = (point, label, color) => {
-    if (!point) return
-    L.circleMarker([point.lat, point.lon], {
-      radius: 6,
-      fillColor: color,
-      color: '#fff',
-      weight: 2,
-      opacity: 1,
-      fillOpacity: 1
-    }).bindTooltip(label, { permanent: true, direction: 'right' }).addTo(routeGroup)
+  if (geometry?.length < 2) geometry = undefined
+  if (geometry !== lastGeometry) {
+    lastGeometry = geometry
+    if (geometry) {
+      const latlngs = geometry === samples ? geometry.map(p=>[p.lat,p.lon]) : geometry.map(p=>[p[1],p[0]])
+      if (routeLine) {
+        routeOutline.setLatLngs(latlngs)
+        routeLine.setLatLngs(latlngs)
+      } else {
+        const style = {lineCap:'round',lineJoin:'round'}
+        routeOutline=L.polyline(latlngs,{...style,color:'#0f172a',weight:6,opacity:.9}).addTo(routeGroup)
+        routeLine=L.polyline(latlngs,{...style,color:'#00f3ff',weight:4,opacity:1}).addTo(routeGroup)
+      }
+    } else if (routeLine) {
+      routeGroup.removeLayer(routeLine)
+      routeGroup.removeLayer(routeOutline)
+      routeLine=routeOutline=undefined
+    }
   }
-
-  const samples = Array.isArray(props.planningPoints) ? props.flightProfile?.analysis?.samples || []
-    : props.analysis?.samples?.length ? props.analysis.samples : (props.planner?.points || []).map((point) => ({ lon: point[0], lat: point[1] }))
-  const fallbackStart = samples.length >= 2 ? samples[0] : null
-  const fallbackEnd = samples.length >= 2 ? samples[samples.length - 1] : null
-  const startPoint = parsePointSafely(props.planner?.startText) || fallbackStart
-  const endPoint = parsePointSafely(props.planner?.endText) || fallbackEnd
-
-  addEndpointMarker(startPoint, '起点', '#44d7b6')
-  addEndpointMarker(endPoint, '终点', '#ea5455')
-
-  if (!props.layers.route) return
-
-  if (samples.length < 2) return
-  if (props.recommendationPreview && !props.planner?.points?.length) return
-  const routeLatLngs = Array.isArray(props.planningPoints) ? props.planningPoints.map(point => [point[1], point[0]])
-    : (props.flightMode || props.recommendationPreview) && props.planner?.points?.length
-      ? props.planner.points.map((point) => [point[1], point[0]]) : samples.map((item) => [item.lat, item.lon])
-  if (routeLatLngs.length < 2) return
-
-  const start = samples[0]
-  const end = samples[samples.length - 1]
-  // 2. 规划航线 - 底层（极简黑色实线边缘，增强对比度）
-  L.polyline(routeLatLngs, {
-    color: '#0f172a',
-    weight: 6,
-    opacity: 0.9,
-    lineCap: 'round',
-    lineJoin: 'round',
-  }).addTo(routeGroup)
-
-  // 3. 所有航线统一使用旧版蓝色粗实线；风险由右侧通航决策与曲线展示。
-  L.polyline(routeLatLngs, {
-    color: '#00f3ff',
-    weight: 4,
-    opacity: 1,
-    lineCap: 'round',
-    lineJoin: 'round',
-  }).addTo(routeGroup)
-
-  if (props.flightMode && props.flightProfile && !Array.isArray(props.planningPoints)) {
-    props.flightProfile.events.forEach((event) => {
-      const label = document.createElement('div')
-      label.textContent = `${formatReplayTime(event.eta)} 北京时间 · ${event.reason}`
-      L.circleMarker([event.lat, event.lon], { color: '#fff', weight: 1, fillColor: '#ea5455',
-        fillOpacity: 1, radius: 4 }).bindTooltip(label).addTo(routeGroup)
-    })
+  const events = geometry && props.flightMode && !demo ? props.flightProfile?.events : undefined
+  if (events === lastEvents) return
+  lastEvents=events
+  for (const marker of eventMarkers.splice(0)) routeGroup.removeLayer(marker)
+  for (const event of events || []) {
+    const label = document.createElement('div')
+    label.textContent = `${formatReplayTime(event.eta)} 北京时间 · ${event.reason}`
+    eventMarkers.push(L.circleMarker([event.lat,event.lon],{color:'#fff',weight:1,fillColor:'#ea5455',fillOpacity:1,radius:4})
+      .bindTooltip(label).addTo(routeGroup))
   }
 }
 
 const clearRoute = () => {
   drawnGroup?.clearLayers()
   routeGroup?.clearLayers()
+  routeLine=routeOutline=lastGeometry=lastEvents=undefined
+  endpoints.clear()
+  eventMarkers.length=0
   routeSelectionGroup?.clearLayers()
   flightProgressGroup?.clearLayers()
 }
@@ -372,7 +413,19 @@ const focusArea = (target) => {
   }
 }
 
+const reportVisibleArea = () => {
+  clearTimeout(viewTimer)
+  viewTimer = setTimeout(() => {
+    const size = map?.getSize()
+    if (!size || size.x <= props.layoutInsets.left + props.layoutInsets.right || !size.y) return
+    const topLeft = map.containerPointToLatLng([props.layoutInsets.left, 0])
+    const bottomRight = map.containerPointToLatLng([size.x - props.layoutInsets.right, size.y])
+    emit('view-change', [topLeft.lng, bottomRight.lat, bottomRight.lng, topLeft.lat])
+  }, 120)
+}
+
 defineExpose({ clearRoute, clearDrawnRoute, focusArea, closePopup: () => map?.closePopup() })
+watch(() => [props.layoutInsets.left, props.layoutInsets.right], reportVisibleArea, { flush: 'post' })
 watch([() => props.frameKey, () => props.layers.velocity, () => props.layers.heatmap,
   () => props.wind, () => props.heatmap], () => frameGate.reset(props.frameKey,
   [...(props.layers.velocity && props.wind?.velocity ? ['velocity'] : []),
@@ -383,15 +436,21 @@ watch(() => [props.recommendations, props.detourEndpoints, props.layers.route, p
 watch([() => props.customDrawing?.active, () => props.customDrawing?.points, () => props.customDrawing?.saving], renderCustomRoute)
 // Frames are replaced atomically; traversing every U/V value on every update
 // adds work without detecting any legitimate in-place weather edits.
-watch([() => props.wind, () => props.layers.velocity, () => props.thresholds.safe,
-  () => props.thresholds.notice, () => props.thresholds.warning, () => props.thresholds.danger], renderWind)
+const bandChanges = [activeBlocks, () => props.thresholds.safe,
+  () => props.thresholds.notice, () => props.thresholds.warning, () => props.thresholds.danger]
+watch([() => props.wind, () => props.frameKey, () => props.layers.velocity, ...bandChanges], renderWind)
 watch(
-  [() => props.heatmap, () => props.wind, () => props.layers.heatmap, () => props.layers.mutation,
-    () => props.thresholds.safe, () => props.thresholds.notice, () => props.thresholds.warning,
-    () => props.thresholds.danger, () => props.thresholds.maxHorizontalWindShear],
+  [() => props.heatmap, () => props.wind, () => props.frameKey, () => props.layers.heatmap,
+    () => props.layers.mutation, () => props.thresholds.maxHorizontalWindShear, ...bandChanges],
   renderHeatmap,
 )
-watch(() => [props.analysis, props.flightMode, props.flightProfile, props.layers.route, props.planner?.startText, props.planner?.endText, props.planner?.points, props.customDrawing?.active, props.planningPoints], renderRoute, { deep: true })
+const domainKey = computed(() => props.wrfDomain?.join(','))
+watch([domainKey, () => props.layers.heatmap || props.layers.velocity], renderWrfBoundary)
+watch([domainKey, () => props.gfsBackground?.fields, () => props.layers.velocity, () => props.layers.heatmap,
+  ...bandChanges], renderGfsBackground)
+watch([() => props.analysis?.samples, () => props.flightMode, () => props.flightProfile, () => props.layers.route,
+  () => props.recommendationPreview, () => props.planner?.startText, () => props.planner?.endText,
+  () => props.planner?.points, () => props.customDrawing?.active, () => props.planningPoints], renderRoute)
 watch(() => [props.aircraftPosition, props.flightMode, props.layers.route, props.customDrawing?.active], renderFlightProgress, { deep: true })
 watch(() => [props.selectedSampleIndex, props.analysis?.samples, props.layers.route, props.customDrawing?.active], renderRouteSelection, { deep: true, flush: 'post' })
 
@@ -399,6 +458,11 @@ onMounted(() => {
   map = L.map('wind-map', { zoomControl: false, attributionControl: true }).fitBounds(CHINA_INITIAL_BOUNDS, { padding: [12, 12] })
   map.createPane('windHeatPane')
   map.getPane('windHeatPane').style.zIndex = 350
+  for (const [name, zIndex] of [['gfsHeatPane', 340], ['gfsVelocityPane', 360], ['wrfBoundaryPane', 395]]) {
+    const pane = map.createPane(name)
+    pane.style.zIndex = zIndex
+    pane.style.pointerEvents = 'none'
+  }
   map.createPane('searchCorridorPane')
   map.getPane('searchCorridorPane').style.zIndex = 390
   map.getPane('searchCorridorPane').style.pointerEvents = 'none'
@@ -435,8 +499,12 @@ onMounted(() => {
     emit('point-click', { lon: latlng.lng, lat: latlng.lat, map })
   })
   map.on('zoomend', () => emit('zoom-changed', map.getZoom()))
+  map.on('moveend resize', reportVisibleArea)
+  reportVisibleArea()
   renderWind()
   renderHeatmap()
+  renderGfsBackground()
+  renderWrfBoundary()
   renderRoute()
   renderSearchCorridors()
   renderRecommendations()
@@ -447,37 +515,47 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(viewTimer)
   map?.remove()
 })
 </script>
 
 <template>
-  <div class="map-viewport" style="position: relative; width: 100%; height: 100%;">
+  <div class="map-viewport">
     <main id="wind-map" class="wind-map"></main>
     <div v-if="searchLines.length" class="search-corridor-status" role="status" :style="{ left: `${layoutInsets.left + 12}px` }">
       <span style="color: #00f3ff">候选航线 · 虚线</span>
     </div>
-    <div class="leaflet-bottom leaflet-left wind-legend-position" style="pointer-events: none; z-index: 640; position: absolute; left: 0; bottom: 0;">
-      <div v-if="layers.heatmap || layers.velocity" class="leaflet-control wind-heat-legend" style="pointer-events: auto;">
-        <strong>风速 m/s (点击分级)</strong>
+    <div class="wind-legend-position">
+      <div v-if="layers.heatmap || layers.velocity" class="wind-heat-legend" aria-label="风速等级筛选"
+        @keydown.esc.stop="dismissWindFeel">
+        <div v-if="wrfDomain" class="wind-source-legend" aria-label="风场数据来源">
+          <span><i class="wrf-boundary-swatch" aria-hidden="true"></i>WRF 降尺度范围</span>
+          <span :title="gfsValidTime ? `${formatReplayTime(gfsValidTime)} 北京时间` : undefined">
+            <i class="gfs-background-swatch" aria-hidden="true"></i>
+            {{ gfsTimeLabel ? `GFS 周边 · ${gfsTimeLabel}` : gfsBackground?.status === 'loading' ? '正在加载 GFS 周边' : '周边暂无 GFS' }}
+          </span>
+        </div>
+        <div class="wind-legend-heading">
+          <strong>风速等级 <span>m/s</span></strong>
+          <button type="button" class="legend-reset" :disabled="!activeBlocks.length" @click="showAllBands">全部</button>
+        </div>
         <div class="legend-blocks">
-          <ElTooltip v-for="(block, i) in heatBlocks" :key="i" placement="top" effect="dark"
-            popper-class="wind-feel-tooltip" :show-after="180" :hide-after="100" :trigger-keys="[]">
-            <template #content>
-              <div class="wind-feel-content">
-                <div class="wind-feel-heading">{{ block.label }} m/s · 地面参考感受</div>
-                <p v-for="feel in block.feel" :key="feel.name" class="wind-feel-item">
-                  <b>{{ feel.name }}</b><span>{{ feel.description }}</span>
-                </p>
-              </div>
-            </template>
-            <div class="legend-block" role="button" tabindex="0"
-                 :aria-pressed="activeBlocks.length === 0 || activeBlocks.includes(i)"
-                 :style="{ background: block.color, opacity: activeBlocks.length === 0 || activeBlocks.includes(i) ? 1 : 0.3 }"
-                 @click="toggleBlock(i)" @keydown.enter.prevent="toggleBlock(i)" @keydown.space.prevent="toggleBlock(i)">
-              {{ ['一级风', '二级风', '三级风', '四级风', '大于四级'][i] }} {{ block.label }}
-            </div>
-          </ElTooltip>
+          <button v-for="(block, i) in heatBlocks" :key="block.name" type="button" class="legend-block"
+            :aria-pressed="activeBlocks.length === 0 || activeBlocks.includes(i)"
+            :aria-describedby="describedBand === i ? 'wind-feel-tooltip' : undefined"
+            @pointerenter="$event.pointerType !== 'touch' && (hoveredBand = i)" @pointerleave="hoveredBand = null"
+            @focus="focusedBand = $event.currentTarget.matches(':focus-visible') ? i : null" @blur="focusedBand = null"
+            @click="toggleBlock(i)">
+            <span class="legend-swatch" :style="{ backgroundColor: block.color }" aria-hidden="true"></span>
+            <span>{{ block.name }}</span><span class="legend-range">{{ block.label }}</span>
+          </button>
+        </div>
+        <div v-if="windFeel?.feel.length" id="wind-feel-tooltip" class="wind-feel-content" role="tooltip">
+          <div class="wind-feel-heading">{{ windFeel.label }} m/s · 地面参考感受</div>
+          <p v-for="feel in windFeel.feel" :key="feel.name" class="wind-feel-item">
+            <b>{{ feel.name }}</b> {{ feel.description }}
+          </p>
         </div>
       </div>
     </div>
@@ -485,14 +563,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.search-corridor-status { position: absolute; top: 58px; z-index: 700; display: flex; gap: 14px; padding: 6px 10px; background: #111e30e8; border-radius: 5px; font-size: 12px; pointer-events: none; }
-:global(.el-popper.wind-feel-tooltip) { max-width: min(320px, calc(100vw - 24px)); padding: 12px 14px; color: #fff; background: #050505; border: 1px solid #555; border-radius: 6px; box-shadow: 0 4px 16px #0008; }
-:global(.el-popper.wind-feel-tooltip .el-popper__arrow::before) { background: #050505; border-color: #555; }
-.wind-feel-content { color: #fff; font: 12px/1.6 sans-serif; text-align: left; }
-.wind-feel-heading { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #ffffff40; font-weight: 700; }
-.wind-feel-item { margin: 0 0 7px; }
-.wind-feel-item:last-child { margin-bottom: 0; }
-.wind-feel-item b, .wind-feel-item span { display: block; color: #fff; }
+.search-corridor-status { position: absolute; top: 14px; z-index: 665; display: flex; gap: 14px; padding: 6px 10px; background: #111e30e8; border-radius: 5px; font-size: 12px; pointer-events: none; }
+.wind-source-legend { display: grid; gap: 3px; margin-bottom: 7px; padding-bottom: 6px; border-bottom: 1px solid #56707c; color: #d1e2e9; font-size: 12px; line-height: 1.35; }
+.wind-source-legend span { display: flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; }
+.wrf-boundary-swatch { width: 19px; border-top: 2px dashed #ffe0a3; }
+.gfs-background-swatch { width: 19px; height: 6px; border-radius: 2px; background: #8aa8b9; }
 :deep(.custom-route-waypoint) { display: flex; align-items: center; justify-content: center; border: 2px solid #00f3ff; border-radius: 50%; color: #fff; background: #07121cf2; font-size: 12px; font-weight: 700; box-shadow: 0 2px 8px #0009; cursor: grab; }
 :deep(.custom-route-waypoint.leaflet-drag-target) { cursor: grabbing; }
 </style>
