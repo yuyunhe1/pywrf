@@ -412,7 +412,7 @@ defineExpose({ refreshJsonDialog })
       <div v-show="activeTab === 'weather'" id="control-tabpanel-weather" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-weather" tabindex="0">
       <!-- 1. 数据选择 -->
       <section style="margin-top: 0;">
-        <h2 style="margin: 0 0 12px;">数据选择</h2>
+        <h2>数据选择</h2>
         <div class="grid-2">
           <label>数据源
             <el-select v-model="selection.source" class="glass-select" popper-class="glass-select-popper" filterable
@@ -464,7 +464,7 @@ defineExpose({ refreshJsonDialog })
       <!-- 2. 区域选择 -->
       <section class="region-location">
 
-        <h2 style="margin: 0 0 12px;">区域定位</h2>
+        <h2>区域定位</h2>
         <div class="grid-3">
           <label>片区选择
             <el-select :model-value="areaSelection.region" class="glass-select" popper-class="glass-select-popper"
@@ -497,12 +497,14 @@ defineExpose({ refreshJsonDialog })
       <section class="route-planning-section" :inert="drawingActive" :aria-disabled="drawingActive">
         <div class="section-heading"><h2>指定时间规划航线</h2><button class="text-button danger-text" @click="$emit('clear-route')">清除航线</button></div>
         <label>航线名称<input v-model="planner.name" type="text" maxlength="120" placeholder="请输入航线名称" /></label>
-        <label>起点<div class="input-group"><input v-model="planner.startText" type="text" placeholder="经度, 纬度" />
+        <div class="route-endpoints">
+        <label class="route-endpoint is-start">起点<div class="input-group"><input v-model="planner.startText" type="text" placeholder="经度, 纬度" />
           <button type="button" class="primary pick-endpoint" :aria-pressed="picking === 'start'"
             @click="$emit('pick-start')">{{ picking === 'start' ? '选点中' : '选起点' }}</button></div></label>
-        <label>终点<div class="input-group"><input v-model="planner.endText" type="text" placeholder="经度, 纬度" />
+        <label class="route-endpoint is-end">终点<div class="input-group"><input v-model="planner.endText" type="text" placeholder="经度, 纬度" />
           <button type="button" class="primary pick-endpoint" :aria-pressed="picking === 'end'"
             @click="$emit('pick-end')">{{ picking === 'end' ? '选点中' : '选终点' }}</button></div></label>
+        </div>
         <label>起飞时间（北京时间）<select :value="planner.departureMode" aria-label="规划起飞方式" @change="chooseDepartureMode">
           <option value="now">现在起飞</option><option value="scheduled">选择未来起飞时间</option>
         </select></label>

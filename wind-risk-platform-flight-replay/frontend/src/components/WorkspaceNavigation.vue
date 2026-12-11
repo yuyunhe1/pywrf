@@ -26,10 +26,13 @@ function navigate(event, index) {
 
 <template>
   <header class="workspace-header">
-    <div class="workspace-header-leading">
-      <button type="button" class="workspace-tool" aria-label="恢复默认布局" title="恢复默认布局" @click="emit('reset')">
-        <WorkspaceIcon name="layout" />
-      </button>
+    <div class="workspace-brand">
+      <span class="workspace-brand-mark"><WorkspaceIcon name="flight" /></span>
+      <div class="workspace-brand-copy">
+        <h1>御风智航</h1>
+        <p class="workspace-brand-description">面向低空无人机通航决策的风场预报平台</p>
+        <p class="workspace-brand-compact">低空风场预报与通航决策</p>
+      </div>
     </div>
 
     <nav ref="navigation" class="workspace-navigation" role="tablist" aria-label="平台功能">
@@ -45,6 +48,9 @@ function navigate(event, index) {
 
     <div class="workspace-header-actions">
       <div class="workspace-node-status"><slot /></div>
+      <button type="button" class="workspace-tool" aria-label="恢复默认布局" title="恢复默认布局" @click="emit('reset')">
+        <WorkspaceIcon name="layout" />
+      </button>
       <button type="button" class="workspace-tool" aria-label="参数配置" title="参数配置"
         aria-haspopup="dialog" :aria-expanded="settingsOpen" :disabled="saving" @click="emit('settings')">
         <WorkspaceIcon name="settings" />
@@ -54,5 +60,6 @@ function navigate(event, index) {
         <WorkspaceIcon name="logout" /><span>{{ signingOut ? '退出中' : '退出' }}</span>
       </button>
     </div>
+
   </header>
 </template>

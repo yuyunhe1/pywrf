@@ -1,4 +1,5 @@
 <script setup>
+import WorkspaceIcon from './WorkspaceIcon.vue'
 import { durationLabel } from '../utils/routeRecords'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
@@ -419,10 +420,10 @@ onBeforeUnmount(() => {
         <section class="core-metrics-section">
           <h2>核心指标</h2>
           <div class="core-metrics">
-            <div class="core-metric"><span :title="analysis?.peak_wind_model ? '包含斜穿、网格边界及角点接触，按实际经过时刻取全程最大值' : ''">{{ analysis?.peak_wind_model ? '全程峰值风速' : '最大风速' }}</span><strong>{{ numberLabel(analysis?.max_wind_speed) }}<small>m/s</small></strong></div>
-            <div class="core-metric"><span>最大水平风切变</span><strong>{{ maxHorizontalWindShearDisplay.value }}<small v-if="maxHorizontalWindShearDisplay.unit">{{ maxHorizontalWindShearDisplay.unit }}</small></strong></div>
-            <div class="core-metric"><span>航线里程</span><strong>{{ numberLabel(analysis?.total_distance_km, 1) }}<small>km</small></strong></div>
-            <div class="core-metric"><span>预计航时</span><strong class="duration-value">{{ flightDuration }}</strong></div>
+            <div class="core-metric core-metric-with-icon"><span :title="analysis?.peak_wind_model ? '包含斜穿、网格边界及角点接触，按实际经过时刻取全程最大值' : ''">{{ analysis?.peak_wind_model ? '全程峰值风速' : '最大风速' }}</span><strong>{{ numberLabel(analysis?.max_wind_speed) }}<small>m/s</small></strong><WorkspaceIcon class="metric-icon" name="wind-speed" /></div>
+            <div class="core-metric core-metric-with-icon"><span>最大水平风切变</span><strong>{{ maxHorizontalWindShearDisplay.value }}<small v-if="maxHorizontalWindShearDisplay.unit">{{ maxHorizontalWindShearDisplay.unit }}</small></strong><WorkspaceIcon class="metric-icon" name="wind-shear" /></div>
+            <div class="core-metric core-metric-with-icon"><span>航线里程</span><strong>{{ numberLabel(analysis?.total_distance_km, 1) }}<small>km</small></strong><WorkspaceIcon class="metric-icon" name="route-distance" /></div>
+            <div class="core-metric core-metric-with-icon"><span>预计航时</span><strong class="duration-value">{{ flightDuration }}</strong><WorkspaceIcon class="metric-icon" name="flight-time" /></div>
           </div>
         </section>
         <section class="wind-chart-section"><h2>航线风速与顺逆风</h2>

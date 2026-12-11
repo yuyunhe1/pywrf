@@ -7,6 +7,7 @@ import ElTable, { ElTableColumn } from 'element-plus/es/components/table/index'
 import 'element-plus/dist/index.css'
 import Entry from './Entry.vue'
 import './style.css'
+import './flightTheme.css'
 import './workspace.css'
 
 const app = createApp(Entry)

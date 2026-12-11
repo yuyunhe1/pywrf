@@ -1,0 +1,13 @@
+:root {
+  --flight-background: #061321;
+  --flight-panel: #0c2033;
+  --flight-input: #071725;
+  --flight-text: #e8f3fa;
+  --flight-muted: #9ab4c6;
+  --flight-ice: #bdeef4;
+  --flight-teal: #91e7da;
+  --flight-border: #85b6cf38;
+  --flight-metal: linear-gradient(175deg, #fff 10%, #d7f1f8 42%, #76b6c8 58%, #dcfaff 80%);
+  --flight-action: linear-gradient(110deg, #9aece0, #65c9df);
+  --flight-surface: linear-gradient(145deg, #163249, #0c2035 55%, #0c1e30);
+}

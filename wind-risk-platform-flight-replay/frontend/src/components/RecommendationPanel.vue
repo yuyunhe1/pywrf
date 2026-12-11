@@ -55,14 +55,14 @@ const earliestContinuous = card => card.windows.departure_windows.some(row => Da
   </section>
 </template>
 <style scoped>
-.recommendation-results { margin-bottom:16px; padding:14px; border-radius:8px; background:#111f2d; color:#fff; }
+.recommendation-results { margin-bottom:15px; padding:14px; border-radius:5px 11px 5px 5px; background:var(--surface-raised); color:var(--flight-text); }
 .recommendation-results h2 { font-size:16px; margin:0; }
-.recommendation-card { border-left:4px dashed var(--recommendation-color); padding:12px; margin-top:12px; background:#0b1723; border-radius:6px; }
+.recommendation-card { border:1px solid #86b7ce29; border-left:2px solid var(--recommendation-color); padding:12px; margin-top:12px; background:linear-gradient(135deg,#234a5b4d,#081a2c73); border-radius:4px; box-shadow:inset 0 1px #e1fff00a; }
 .recommendation-card strong { color:var(--recommendation-color); }
 .selectable-card { cursor:pointer; outline:1px solid transparent; transition:outline-color .15s,background .15s; }
-.selectable-card:hover { background:#12273a; }
+.selectable-card:hover { background:#1c405373; }
 .selectable-card:focus-visible { outline:2px solid #65d7f0; outline-offset:2px; }
-.selected-card { outline-color:#65d7f0; background:#122b3d; }
+.selected-card { outline-color:#a1dfd6; background:linear-gradient(135deg,#2f6a6b59,#14344980); }
 .selected-badge,.switching-badge { display:inline-block; margin:8px 8px 0 0; padding:3px 8px; border-radius:4px; font-size:12px; }
 .selected-badge { color:#fff; background:#17617c; }
 .switching-badge { color:#fff; background:#34485a; }

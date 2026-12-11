@@ -12,7 +12,11 @@ export const useWorkspaceLayout = () => {
   const panels = computed(() => compact.value ? {
     leftWidth: Math.min(360, viewport.value - 32), rightWidth: Math.min(380, viewport.value - 32),
     leftOpen: drawer.value === 'left', rightOpen: drawer.value === 'right',
-  } : fitDesktopPanels(preferred, viewport.value))
+  } : fitDesktopPanels({
+    ...preferred,
+    leftWidth: preferred.leftWidth === 320 ? Math.min(440, Math.max(320, viewport.value * .2)) : preferred.leftWidth,
+    rightWidth: preferred.rightWidth === 360 ? Math.min(460, Math.max(360, viewport.value * .22)) : preferred.rightWidth,
+  }, viewport.value))
   const insets = computed(() => ({
     left: !compact.value && panels.value.leftOpen ? panels.value.leftWidth + 12 : 12,
     right: !compact.value && panels.value.rightOpen ? panels.value.rightWidth + 12 : 12,

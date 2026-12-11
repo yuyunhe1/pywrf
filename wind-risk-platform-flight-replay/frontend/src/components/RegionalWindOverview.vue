@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import WorkspaceIcon from './WorkspaceIcon.vue'
 import { toBeijingInput } from '../utils/flightReplay.js'
 import { summarizeRegionalWind } from '../utils/regionalWind.js'
 import { WIND_BAND_COLORS, WIND_BAND_LABELS } from '../utils/windBands.js'
@@ -43,40 +44,52 @@ const formatShare = value => {
     <div class="panel-content">
       <section class="regional-wind" aria-label="所选区域风况">
         <header class="regional-wind-header">
+          <div class="regional-wind-heading-copy">
           <h3>{{ area.label }}</h3>
           <p v-if="frame" class="regional-wind-meta">
             <span>{{ source }} · {{ frame.level }}</span>
             <span v-if="validTime"><time :datetime="frame.valid_time">{{ validTime }}</time> 北京时间</span>
           </p>
+          </div>
+          <svg class="regional-wind-emblem" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="26" /><circle cx="32" cy="32" r="19" stroke-dasharray="2 4" />
+            <path d="M32 3v7M32 54v7M3 32h7M54 32h7" />
+            <path v-if="summary.status === 'ready' && Number.isFinite(summary.direction.degrees)" class="wind-heading-needle" d="m32 12 7 25-7-6-7 6 7-25Z" :transform="`rotate(${summary.direction.degrees} 32 32)`" />
+            <path v-else class="wind-heading-flow" d="M19 26h20a4 4 0 1 0-4-4M17 33h29M20 40h15a4 4 0 1 1-4 4" />
+          </svg>
         </header>
         <p v-if="summary.status !== 'ready'" class="regional-wind-status" role="status">{{ statusText[summary.status] }}</p>
         <template v-else>
           <dl class="core-metrics regional-wind-metrics">
-            <div class="core-metric">
+            <div class="core-metric core-metric-with-icon">
               <dt>区域平均风速</dt>
               <dd><strong>{{ summary.meanSpeed.toFixed(2) }}</strong><small>m/s</small></dd>
+              <WorkspaceIcon class="metric-icon" name="wind-speed" />
             </div>
-            <div class="core-metric">
+            <div class="core-metric core-metric-with-icon">
               <dt>最高格点风速</dt>
               <dd><strong>{{ summary.maxSpeed.toFixed(2) }}</strong><small>m/s</small></dd>
+              <WorkspaceIcon class="metric-icon" name="wind-peak" />
             </div>
-            <div class="core-metric">
+            <div class="core-metric core-metric-with-icon">
               <dt>主要来向</dt>
               <dd>
                 <strong>{{ summary.direction.label }}</strong>
                 <small v-if="Number.isFinite(summary.direction.degrees)">{{ summary.direction.degrees }}°</small>
               </dd>
+              <WorkspaceIcon class="metric-icon" name="compass" />
             </div>
-            <div class="core-metric">
+            <div class="core-metric core-metric-with-icon">
               <dt>达阈值格点占比</dt>
               <dd><strong>{{ formatShare(summary.strongShare) }}</strong></dd>
               <small v-if="Number.isFinite(summary.strongShare)" class="regional-wind-limit">≥ {{ thresholds.danger }} m/s</small>
+              <WorkspaceIcon class="metric-icon" name="coverage" />
             </div>
           </dl>
         </template>
       </section>
 
-      <details v-if="summary.status === 'ready'" class="assessment-detail regional-wind-detail">
+      <details v-if="summary.status === 'ready'" class="assessment-detail regional-wind-detail" open>
         <summary>查看风级分布</summary>
         <ul v-if="summary.bandShares" class="regional-wind-bands">
           <li v-for="(share, index) in summary.bandShares" :key="WIND_BAND_LABELS[index]">
@@ -98,18 +111,23 @@ const formatShare = value => {
 </template>
 
 <style scoped>
-.regional-wind-header { padding-bottom: 10px; border-bottom: 1px solid #38515e; }
-.regional-wind-header h3 { margin: 0; padding: 0; border: 0; font-size: 18px; letter-spacing: .2px; color: #edf8f6; }
+.regional-wind-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid #86c1ce30; }
+.regional-wind-heading-copy { min-width: 0; }
+.regional-wind-header h3 { margin: 0; padding: 0; border: 0; font-size: 17px; line-height: 1.5; letter-spacing: .04em; color: #daf1f2; }
+.regional-wind-emblem { width: 64px; height: 64px; flex-shrink: 0; stroke: #7fc6d14d; stroke-width: .8; }
+.wind-heading-needle { fill: #b2ece5; stroke: #d4fff2; stroke-width: 1; }
+.wind-heading-flow { stroke: #a1dfdf; stroke-width: 1.2; stroke-linecap: round; }
 .regional-wind-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 5px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
 .regional-wind-status { margin: 11px 0; color: var(--text-muted); line-height: 1.65; font-size: 14px; }
 .regional-wind-metrics { gap: 8px; margin: 12px 0 0; }
-.regional-wind-metrics dt { color: #c7dce6; font-size: 12px; line-height: 1.5; }
+.regional-wind-metrics dt { color: #a8c6d4; font-size: 12px; line-height: 1.5; }
 .regional-wind-metrics dd { margin: 0; }
+.regional-wind-metrics .metric-icon { top: 32px; bottom: auto; }
 .regional-wind-metrics small { font-size: 12px; }
 .regional-wind-metrics .regional-wind-limit { margin-left: 0; }
 .regional-wind-bands { display: grid; gap: 8px; margin: 0; padding: 0 12px; list-style: none; font-size: 12px; }
 .regional-wind-bands li { display: grid; grid-template-columns: 52px minmax(0, 1fr) 52px; align-items: center; gap: 8px; }
 .regional-wind-bands li > span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-.regional-wind-track { height: 7px; overflow: hidden; border-radius: 4px; background: #0d1821; }
+.regional-wind-track { height: 6px; overflow: hidden; border-radius: 2px; background: #061725; box-shadow: inset 0 1px 3px #010a164d; }
 .regional-wind-track i { display: block; height: 100%; border-radius: inherit; }
 </style>

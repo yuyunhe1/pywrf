@@ -38,6 +38,7 @@ const emit = defineEmits(['sign-out'])
 const workspace = useWorkspaceLayout()
 const { panels, compact, insets, resizing } = workspace
 const controlTab = ref('weather')
+const controlPanelTitles = { weather: '风场可视化', specified: '指定时间航线规划', recommended: '起飞时间推荐', history: '历史航线回放' }
 const showWindOverview = computed(() => controlTab.value === 'weather')
 const settingsOpen = ref(false)
 const switchControlTab = tab => {
@@ -1831,7 +1832,7 @@ onBeforeUnmount(() => {
       <PlatformStatus @switch="backendSwitched" />
     </WorkspaceNavigation>
     <div v-if="compact && (panels.leftOpen || panels.rightOpen)" class="panel-backdrop" @click="workspace.showMap()"></div>
-    <WorkspacePanel side="left" title="操作面板" :width="panels.leftWidth" :visible="panels.leftOpen" :compact="compact"
+    <WorkspacePanel side="left" :title="controlPanelTitles[controlTab] || '飞行任务'" :heading-icon="controlTab" :width="panels.leftWidth" :visible="panels.leftOpen" :compact="compact"
       @toggle="panels.leftOpen ? workspace.close('left') : workspace.open('left')">
       <ControlPanel ref="controlPanelRef" v-model:settings-open="settingsOpen" :active-tab="controlTab"
         :native-level="fixedRouteSelection?.v3 ? fixedRouteSelection.level : ''" :replay-active="flightMode" :options="options" :selection="selection" :layers="layers" :thresholds="thresholds" :flight-settings="flightSettings" :planner="planner" :saved-routes="savedRoutes" :area-selection="areaSelection" :area-presets="areaPresets" :loading="windLoading" :picking="picking" :drawing-active="customDrawing.active" :drawing-saving="customDrawing.saving" :saved-current="Boolean(savedCurrent)" :saving-route="savingRoute" :save-error="saveError" :planning-status="planningStatus" :recommendation-baseline="recommendationBaseline" :recommendation-range="recommendationRange" :planning-entry="planningEntry" :detour-segment="detourSegment" :max-detour-percent="maxDetourPercent" :recommending="recommending" :previewing-recommendation="Boolean(recommendationPreview)" @detour-segment="detourSegment = $event" @detour-limit="maxDetourPercent = $event" @recommend-detour="runDetourRecommendation" @cancel-recommendation="stopRecommendation" @export-route="exportCurrentRoute" @notice="showTemporaryError" @draw-custom-route="beginCustomDrawing" @recommend-range="rangePrompt.open('replan')" @reload="loadWindField" @clear-route="clearRoute" @pick-start="beginPicking('start')" @pick-end="beginPicking('end')" @plan-route="runPlan" @cancel-plan="stopPlanning" @save-route="persistRoute" @load-routes="refreshRoutes" @delete-route="removeRoute" @focus-area="focusArea" @import-route-file="importRouteFile" />
