@@ -11,6 +11,8 @@ python -m venv .\wind-risk-platform-flight-replay\backend\.venv
 .\wind-risk-platform-flight-replay\backend\.venv\Scripts\python.exe -m pip install -r .\wind-risk-platform-flight-replay\backend\requirements.txt
 ```
 
+网关和本机备用后端共用新版的 `backend/.venv`。在本机部署中，该目录是指向 `data/platform_runtime/v3-python` 的 Windows 目录联接，使服务可按现有权限读写共享风场和航线数据。清理运行目录时需保留联接的目标。全新安装按上述命令创建普通虚拟环境即可，无需安装旧版平台。
+
 临时公网展示需要 Cloudflare 的 `cloudflared`。可用 `winget install --id Cloudflare.cloudflared --exact` 安装并重新打开 PowerShell，也可以将 Windows 可执行文件放在仓库根目录下的 `cloudflared\cloudflared-windows-amd64.exe`。公网地址由隧道进程分配，每次重新启动都可能变化。[Cloudflare 下载说明](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)
 
 ## V3 登录与导航
