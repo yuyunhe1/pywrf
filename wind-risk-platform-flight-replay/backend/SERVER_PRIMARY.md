@@ -56,7 +56,7 @@ $scripts = '.\wind-risk-platform-flight-replay\backend\scripts'
 .\wind-risk-platform-flight-replay\backend\scripts\start_platform_gateway.ps1 -Auto
 ```
 
-需要永久恢复原前端直接访问 8001 时，运行 `backend/scripts/restore_local_entry.ps1`。它核实本机健康、等待历史同步结束、备份本机数据库与导出文件并恢复切换前记录的前端构建。已确认的历史和待传路线均已落入本机库。进入直连模式后，本机可独立修改历史；再次启用服务器主库前应核对直连期间的变更，避免镜像覆盖。作为初次迁移的恢复材料，本机保留 `backups/server-primary-20261129-220550/` 及 `data/platform_gateway/previous-runtime.json`。节点私钥和 `node.key` 仅用于本机运维。
+需要让当前 V3 前端永久直连本机 8001 时，运行 `backend/scripts/restore_local_entry.ps1`。它核实本机健康、等待历史同步结束、备份本机数据库与导出文件，然后使用当前 V3 构建启动前端。已确认的历史和待传路线均已落入本机库。进入直连模式后，本机可独立修改历史；再次启用服务器主库前应核对直连期间的变更，避免镜像覆盖。网关和本机后端使用新版平台的 `backend/.venv`。节点私钥和 `node.key` 仅用于本机运维。
 
 ## 2026-11-29 验收
 

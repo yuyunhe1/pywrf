@@ -8,7 +8,6 @@ if exist "%~dp0..\..\data\platform_gateway\enabled" if not defined PLATFORM_NODE
     set "PLATFORM_STATE_DIR=%~dp0..\..\data\platform_gateway"
     set "PLATFORM_GFS_MIRROR=%~dp0..\..\data\platform_gateway\gfs-hourly-mirror"
     set "GFS_AUTO_DOWNLOAD=0"
-    if exist "%~dp0..\..\wind-risk-platform\backend\.venv\Scripts\uvicorn.exe" set "BACKEND_PYTHON_OVERRIDE=%~dp0..\..\wind-risk-platform\backend\.venv\Scripts\python.exe"
 )
 
 cd /d "%~dp0"
@@ -100,7 +99,6 @@ if not defined WRF_CACHE_REMOTE_KEY if exist "%USERPROFILE%\.ssh\pywrf_server_ed
 if not defined WRF_CACHE_REMOTE_KEY if exist "%USERPROFILE%\.ssh\gdex_proxy_ed25519" set "WRF_CACHE_REMOTE_KEY=%USERPROFILE%\.ssh\gdex_proxy_ed25519"
 
 set "BACKEND_PYTHON=python"
-if exist "..\..\wind-risk-platform\backend\.venv\Scripts\python.exe" set "BACKEND_PYTHON=%~dp0..\..\wind-risk-platform\backend\.venv\Scripts\python.exe"
 if exist ".venv\Scripts\python.exe" set "BACKEND_PYTHON=%~dp0.venv\Scripts\python.exe"
 if defined BACKEND_PYTHON_OVERRIDE set "BACKEND_PYTHON=%BACKEND_PYTHON_OVERRIDE%"
 "%BACKEND_PYTHON%" -m uvicorn app.main:app %BACKEND_RELOAD_ARG% --port %BACKEND_PORT%

@@ -22,8 +22,8 @@ if ($ForceLocal) { [IO.File]::WriteAllText($flag,'local'); return }
 if ($Auto) { if (Test-Path $flag) { Remove-Item -LiteralPath $flag }; return }
 if (Test-Path (Join-Path $state 'direct-mode')) {throw '当前为本机直连模式，请先核对两端历史记录后再恢复主算入口'}
 if(!$Trial -and !$StartFrontend -and !$StartLocal) { $StartFrontend=$true; $StartLocal=$true }
-$python = Join-Path $workspace 'wind-risk-platform/backend/.venv/Scripts/python.exe'
-if (!(Test-Path $python)) { $python = Join-Path $backend '.venv/Scripts/python.exe' }
+$python = Join-Path $backend '.venv/Scripts/python.exe'
+if (!(Test-Path -LiteralPath $python -PathType Leaf)) { throw '缺少 V3 后端 Python 环境，请先按 PLATFORM_GUIDE.md 安装依赖。' }
 $env:OPENBLAS_NUM_THREADS = '1'
 $env:OMP_NUM_THREADS = '1'
 $env:MKL_NUM_THREADS = '1'

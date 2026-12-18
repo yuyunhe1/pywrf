@@ -11,8 +11,7 @@ for($depth=0;$depth -lt 10;$depth++) {
     $ids+=$more
 }
 $base=Split-Path $PSScriptRoot
-$py=Join-Path (Resolve-Path (Join-Path $base '../..')).Path 'wind-risk-platform/backend/.venv/Scripts/python.exe'
-if (!(Test-Path -LiteralPath $py)) { $py=Join-Path $base '.venv/Scripts/python.exe' }
+$py=Join-Path $base '.venv/Scripts/python.exe'
 @'
 import ctypes, os, sys, time
 from ctypes import wintypes

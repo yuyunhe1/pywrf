@@ -1,12 +1,12 @@
-# Permanently return the local preview to the previous build and port 8001.
+# Permanently switch the current V3 preview to port 8001.
 # For ordinary VPN outages use automatic failover or -ForceLocal instead.
 $ErrorActionPreference='Stop'
 $backend=Split-Path $PSScriptRoot
 $workspace=(Resolve-Path (Join-Path $backend '../..')).Path
 $state=Join-Path $workspace 'data/platform_gateway'
 $frontend=Join-Path (Split-Path $backend) 'frontend'
-$prior=Get-Content -Encoding utf8 -Raw -LiteralPath (Join-Path $state 'previous-frontend.json')|ConvertFrom-Json
-if(!(Test-Path -LiteralPath (Join-Path $frontend ".releases/$($prior.directory)/index.html"))) {throw '原前端构建缺失'}
+$release=Get-Content -Encoding utf8 -Raw -LiteralPath (Join-Path $frontend '.releases/current.json')|ConvertFrom-Json
+if($release.directory -notmatch '^release-[0-9]+-[0-9a-f]{8}$' -or !(Test-Path -LiteralPath (Join-Path $frontend ".releases/$($release.directory)/index.html"))) {throw '当前 V3 前端构建缺失'}
 $gate='http://127.0.0.1:18080/api/platform/status'
 $health=Invoke-RestMethod -NoProxy -TimeoutSec 5 'http://127.0.0.1:8001/api/health'
 if($health.status -ne 'ok'){throw '本机后端未就绪'}
@@ -26,8 +26,7 @@ try {
     if(!$ready){throw '正在等待进行中的历史同步完成'}
     $backup=Join-Path $state ('rollback-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
     New-Item -ItemType Directory -Path $backup | Out-Null
-    $py=Join-Path $workspace 'wind-risk-platform/backend/.venv/Scripts/python.exe'
-    if (!(Test-Path -LiteralPath $py)) { $py=Join-Path $backend '.venv/Scripts/python.exe' }
+    $py=Join-Path $backend '.venv/Scripts/python.exe'
     @'
 import sqlite3,sys
 from pathlib import Path
@@ -41,9 +40,6 @@ with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as src, closing(s
     Copy-Item -LiteralPath (Join-Path $backend 'data/exported_routes') -Destination $backup -Recurse
     & (Join-Path $PSScriptRoot 'stop_platform_process.ps1') -RootPid ([int](Get-Content (Join-Path $state 'frontend.pid')))
     & (Join-Path $PSScriptRoot 'stop_platform_process.ps1') -RootPid ([int](Get-Content (Join-Path $state 'gateway.pid')))
-    $temp=Join-Path $frontend '.releases/restore-current.tmp'
-    Copy-Item -LiteralPath (Join-Path $state 'previous-frontend.json') -Destination $temp
-    [IO.File]::Replace($temp,(Join-Path $frontend '.releases/current.json'),(Join-Path $backup 'gateway-current.json'))
     $marker=Join-Path $state 'enabled'
     if(Test-Path $marker){Remove-Item -LiteralPath $marker}
     $headers=@{'X-Platform-Key'=[IO.File]::ReadAllText((Join-Path $state 'node.key')).Trim()}
