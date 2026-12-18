@@ -17,7 +17,7 @@ const earliestContinuous = card => card.windows.departure_windows.some(row => Da
 </script>
 <template>
   <section v-if="workflow && (workflow.mode !== 'specified_time' || workflow.recommendations?.length)" class="recommendation-results" aria-live="polite">
-    <div class="section-heading"><h2>{{ workflow.mode === 'departure_range' ? '时间段内的低风航线推荐' : workflow.mode === 'fixed_route' ? '局部绕行推荐' : '起飞方案' }}</h2>
+    <div class="region-caption-row"><strong class="region-caption">{{ workflow.mode === 'departure_range' ? '时间段内的低风航线推荐' : workflow.mode === 'fixed_route' ? '局部绕行推荐' : '起飞方案' }}</strong>
       <button v-if="busy" class="text-button" @click="$emit('cancel')">停止</button></div>
     <template v-if="workflow.mode === 'departure_range'">
       <p>{{ formatDepartureTime(workflow.departure_start_at) }} — {{ formatDepartureTime(workflow.departure_end_at) }}</p>
@@ -55,18 +55,19 @@ const earliestContinuous = card => card.windows.departure_windows.some(row => Da
   </section>
 </template>
 <style scoped>
-.recommendation-results { margin-bottom:15px; padding:14px; border-radius:5px 11px 5px 5px; background:var(--surface-raised); color:var(--flight-text); }
-.recommendation-results h2 { font-size:16px; margin:0; }
-.recommendation-card { border:1px solid #86b7ce29; border-left:2px solid var(--recommendation-color); padding:12px; margin-top:12px; background:linear-gradient(135deg,#234a5b4d,#081a2c73); border-radius:4px; box-shadow:inset 0 1px #e1fff00a; }
-.recommendation-card strong { color:var(--recommendation-color); }
+.recommendation-results { color:var(--flight-text); }
+.recommendation-card { border:0; border-bottom:1px solid #74adbf27; padding:10px 0; margin-top:4px; background:transparent; border-radius:0; }
+.recommendation-card strong { display:block; color:var(--recommendation-color); font-size:15px; line-height:1.5; }
+.recommendation-card p { margin:6px 0; font-size:12px; line-height:1.6; color:#b4cfdc; }
+.recommendation-card p:first-of-type { color:#f0fbff; font-size:14px; font-weight:600; }
 .selectable-card { cursor:pointer; outline:1px solid transparent; transition:outline-color .15s,background .15s; }
 .selectable-card:hover { background:#1c405373; }
 .selectable-card:focus-visible { outline:2px solid #65d7f0; outline-offset:2px; }
-.selected-card { outline-color:#a1dfd6; background:linear-gradient(135deg,#2f6a6b59,#14344980); }
+.selected-card { padding-inline:8px; outline-color:transparent; background:#245365; }
 .selected-badge,.switching-badge { display:inline-block; margin:8px 8px 0 0; padding:3px 8px; border-radius:4px; font-size:12px; }
 .selected-badge { color:#fff; background:#17617c; }
 .switching-badge { color:#fff; background:#34485a; }
 .recommended-windows { list-style:none; padding:0; color:#b6f7d0; }
-.recommended-windows li { padding:5px 0; font-size:14px; }
+.recommended-windows li { padding:5px 0; font-size:13px; }
 .recommendation-benefits { font-size:12px; color:#dce9f3; }
 </style>

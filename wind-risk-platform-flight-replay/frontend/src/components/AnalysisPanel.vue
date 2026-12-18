@@ -19,7 +19,6 @@ const props = defineProps({
   thresholds: Object,
   selectedSampleIndex: { type: Number, default: null },
   departureWindows: Object,
-  specifiedTimePlan: Boolean,
   replay: Object,
   playheadSampleIndex: { type: Number, default: null },
   recommendation: Object,
@@ -147,10 +146,10 @@ const renderWindChart = async () => {
   }
   const samples = props.analysis?.samples || []
   windChart.setOption({
-    grid: { left: 35, right: 35, top: 30, bottom: 20 },
+    grid: { left: 36, right: 36, top: 38, bottom: 26 },
     legend: {
       data: [
-        { name: '总风速', itemStyle: { color: '#00f3ff' } },
+        { name: '总风速', itemStyle: { color: '#75e0eb' } },
         {
           name: '顺逆风分量',
           itemStyle: {
@@ -164,11 +163,11 @@ const renderWindChart = async () => {
         }
       ],
       icon: 'circle',
-      top: 0,
+      top: 6,
       left: 'center',
-      itemWidth: 8,
+      itemWidth: 10,
       itemHeight: 8,
-      textStyle: { color: '#8fa6b9', fontSize: 12 }
+      textStyle: { color: '#b1cbd7', fontSize: 11 }
     },
     tooltip: {
       trigger: 'axis',
@@ -177,7 +176,7 @@ const renderWindChart = async () => {
       backgroundColor: 'rgba(10, 25, 41, 0.9)',
       borderColor: 'rgba(68, 215, 182, 0.3)',
       textStyle: { color: '#eaf5ff', fontSize: 12 },
-      axisPointer: { type: 'cross', lineStyle: { color: 'rgba(0, 243, 255, 0.3)' } },
+      axisPointer: { type: 'cross', lineStyle: { color: 'rgba(117, 224, 235, 0.23)' } },
       formatter: function (params) {
         if (!params.length) return '';
         const sample = samples[params[0].dataIndex];
@@ -205,10 +204,10 @@ const renderWindChart = async () => {
       data: flightMode.value ? undefined : samples.map((item) => item.distance_km.toFixed(1)),
       min: flightMode.value ? 0 : undefined,
       max: flightMode.value ? samples.at(-1)?.distance_km || 1 : undefined,
-      axisLabel: { color: '#8fa6b9', fontSize: 12 },
+      axisLabel: { color: '#b1cbd7', fontSize: 11 },
       axisLine: { lineStyle: { color: 'rgba(255,255,255,0.1)' } },
       splitLine: { show: false },
-      nameTextStyle: { color: '#6b8296', fontSize: 12 }
+      nameTextStyle: { color: '#91b5c7', fontSize: 11 }
     },
     yAxis: [
       {
@@ -216,17 +215,17 @@ const renderWindChart = async () => {
         name: 'm/s',
         min: 0,
         max: ({ max }) => Number.isFinite(max) ? Math.max(1, Math.ceil(max * 1.15)) : 1,
-        axisLabel: { color: '#8fa6b9', fontSize: 12 },
-        splitLine: { lineStyle: { color: 'rgba(255,255,255,0.05)', type: 'dashed' } },
-        nameTextStyle: { color: '#6b8296', fontSize: 12 }
+        axisLabel: { color: '#b1cbd7', fontSize: 11 },
+        splitLine: { lineStyle: { color: 'rgba(151,198,217,0.13)', type: 'dashed' } },
+        nameTextStyle: { color: '#91b5c7', fontSize: 11 }
       },
       {
         type: 'value',
         name: 'm/s',
         position: 'right',
-        axisLabel: { color: '#8fa6b9', fontSize: 12 },
+        axisLabel: { color: '#b1cbd7', fontSize: 11 },
         splitLine: { show: false },
-        nameTextStyle: { color: '#6b8296', fontSize: 12 }
+        nameTextStyle: { color: '#91b5c7', fontSize: 11 }
       }
     ],
     series: [
@@ -241,11 +240,11 @@ const renderWindChart = async () => {
           const speed = Number.isFinite(item.wind_speed) ? Number(item.wind_speed.toFixed(3)) : null
           return flightMode.value ? [item.distance_km, speed] : speed
         }),
-        lineStyle: { color: '#00f3ff', width: 2, shadowColor: 'rgba(0, 243, 255, 0.5)', shadowBlur: 10 },
+        lineStyle: { color: '#75e0eb', width: 2.2 },
         areaStyle: {
           color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(0, 243, 255, 0.3)' },
-            { offset: 1, color: 'rgba(0, 243, 255, 0.0)' }
+            { offset: 0, color: 'rgba(117, 224, 235, 0.23)' },
+            { offset: 1, color: 'rgba(117, 224, 235, 0)' }
           ])
         }
       },
@@ -316,19 +315,19 @@ const renderShearChart = async () => {
       name: '累计里程 (km)',
       nameLocation: 'middle',
       nameGap: 24,
-      axisLabel: { color: '#8fa6b9', fontSize: 12 },
+      axisLabel: { color: '#b1cbd7', fontSize: 11 },
       axisLine: { lineStyle: { color: 'rgba(255,255,255,0.14)' } },
       splitLine: { show: false },
-      nameTextStyle: { color: '#6b8296', fontSize: 12 },
+      nameTextStyle: { color: '#91b5c7', fontSize: 11 },
     },
     yAxis: {
       type: 'value',
       min: 0,
       name: 'm/s',
-      axisLabel: { color: '#8fa6b9', fontSize: 12 },
+      axisLabel: { color: '#b1cbd7', fontSize: 11 },
       axisLine: { show: true, lineStyle: { color: 'rgba(255,255,255,0.14)' } },
-      splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)', type: 'dashed' } },
-      nameTextStyle: { color: '#6b8296', fontSize: 12 },
+      splitLine: { lineStyle: { color: 'rgba(151,198,217,0.13)', type: 'dashed' } },
+      nameTextStyle: { color: '#91b5c7', fontSize: 11 },
     },
     series: [{
       name: '水平风切变',
@@ -336,8 +335,8 @@ const renderShearChart = async () => {
       data: model.barData,
       barWidth: 10,
       itemStyle: {
-        color: '#00c2d7',
-        borderColor: '#78f4ff',
+        color: '#54b9dc',
+        borderColor: '#8de2ea',
         borderWidth: 1,
         borderRadius: [2, 2, 0, 0],
       },
@@ -392,64 +391,72 @@ onBeforeUnmount(() => {
 <template>
   <div ref="panelEl" class="panel-body analysis-body">
     <div class="panel-content">
-      <RecommendationPanel :workflow="recommendation" :preview-id="recommendationPreview" :adopting="adoptingRecommendation" :busy="recommending"
-        :selected-id="recommendationSelected" :pending-id="recommendationPending" @select="$emit('recommendation-select',$event)"
-        @preview="$emit('recommendation-preview',$event)" @adopt="$emit('recommendation-adopt',$event)"
-        @close-preview="$emit('recommendation-close')" @cancel="$emit('recommendation-cancel')" />
-      <div v-if="!hasRoute" class="analysis-empty">
-        <div class="assessment-illustration" aria-hidden="true">
-          <svg viewBox="0 0 160 160" fill="none">
-            <circle cx="80" cy="80" r="65" class="radar-outer" />
-            <circle cx="80" cy="80" r="46" class="radar-ring" />
-            <circle cx="80" cy="80" r="26" class="radar-ring" />
-            <path d="M15 80h130M80 15v130" class="radar-axis" />
-            <path d="M36 115 65 98l22-40 39-20" class="radar-route" />
-            <circle cx="36" cy="115" r="4" class="radar-point" />
-            <circle cx="126" cy="38" r="4" class="radar-point" />
-            <path d="m81 60 13 29-15-7-14 9 16-31Z" class="radar-aircraft" />
-            <path d="M49 15h14M15 49V35h14M111 145h-14M145 111v14h-14" class="radar-corners" />
-          </svg>
-        </div>
-        <h2>{{ planningStatus?.label || '开始一次通航评估' }}</h2>
-        <p>{{ planningStatus?.message || (planningStatus?.label ? '找到并验证航线后将在这里显示通航结果。' : '选择历史航线、在地图绘制，或设置起终点生成航线。') }}</p>
-        <span v-if="planningStatus?.label && Number.isFinite(planningStatus.elapsed)">已用时 {{ Math.floor(planningStatus.elapsed) }} 秒</span>
-      </div>
-      <template v-else>
-        <DepartureWindowsSection v-if="departureWindows?.active && !specifiedTimePlan" :departure-windows="departureWindows" @window-cancel="$emit('window-cancel')" />
-
-        <section class="core-metrics-section">
-          <h2>核心指标</h2>
-          <div class="core-metrics">
-            <div class="core-metric core-metric-with-icon"><span :title="analysis?.peak_wind_model ? '包含斜穿、网格边界及角点接触，按实际经过时刻取全程最大值' : ''">{{ analysis?.peak_wind_model ? '全程峰值风速' : '最大风速' }}</span><strong>{{ numberLabel(analysis?.max_wind_speed) }}<small>m/s</small></strong><WorkspaceIcon class="metric-icon" name="wind-speed" /></div>
-            <div class="core-metric core-metric-with-icon"><span>最大水平风切变</span><strong>{{ maxHorizontalWindShearDisplay.value }}<small v-if="maxHorizontalWindShearDisplay.unit">{{ maxHorizontalWindShearDisplay.unit }}</small></strong><WorkspaceIcon class="metric-icon" name="wind-shear" /></div>
-            <div class="core-metric core-metric-with-icon"><span>航线里程</span><strong>{{ numberLabel(analysis?.total_distance_km, 1) }}<small>km</small></strong><WorkspaceIcon class="metric-icon" name="route-distance" /></div>
-            <div class="core-metric core-metric-with-icon"><span>预计航时</span><strong class="duration-value">{{ flightDuration }}</strong><WorkspaceIcon class="metric-icon" name="flight-time" /></div>
+      <section class="decision-overview">
+        <h2><WorkspaceIcon class="section-title-icon" name="decision" />通航评估</h2>
+        <div class="region-body" role="region" aria-label="通航评估" tabindex="0">
+          <RecommendationPanel :workflow="recommendation" :preview-id="recommendationPreview" :adopting="adoptingRecommendation" :busy="recommending"
+            :selected-id="recommendationSelected" :pending-id="recommendationPending" @select="$emit('recommendation-select',$event)"
+            @preview="$emit('recommendation-preview',$event)" @adopt="$emit('recommendation-adopt',$event)"
+            @close-preview="$emit('recommendation-close')" @cancel="$emit('recommendation-cancel')" />
+          <div v-if="!hasRoute" class="analysis-empty">
+            <div class="assessment-illustration" aria-hidden="true">
+              <svg viewBox="0 0 160 160" fill="none">
+                <circle cx="80" cy="80" r="65" class="radar-outer" />
+                <circle cx="80" cy="80" r="46" class="radar-ring" />
+                <circle cx="80" cy="80" r="26" class="radar-ring" />
+                <path d="M15 80h130M80 15v130" class="radar-axis" />
+                <path d="M36 115 65 98l22-40 39-20" class="radar-route" />
+                <circle cx="36" cy="115" r="4" class="radar-point" />
+                <circle cx="126" cy="38" r="4" class="radar-point" />
+                <path d="m81 60 13 29-15-7-14 9 16-31Z" class="radar-aircraft" />
+                <path d="M49 15h14M15 49V35h14M111 145h-14M145 111v14h-14" class="radar-corners" />
+              </svg>
+            </div>
+            <strong class="assessment-state-title">{{ planningStatus?.label || '开始一次通航评估' }}</strong>
+            <p>{{ planningStatus?.message || (planningStatus?.label ? '找到并验证航线后将在这里显示通航结果。' : '选择历史航线、在地图绘制，或设置起终点生成航线。') }}</p>
+            <span v-if="planningStatus?.label && Number.isFinite(planningStatus.elapsed)">已用时 {{ Math.floor(planningStatus.elapsed) }} 秒</span>
           </div>
-        </section>
-        <section class="wind-chart-section"><h2>航线风速与顺逆风</h2>
-          <p v-if="chartLoading" role="status">正在加载曲线…</p>
-          <p v-if="chartError" role="alert">{{ chartError }} <button @click="renderWindChart(); renderShearChart()">重试</button></p>
-          <div ref="windChartEl" class="chart wind-chart"></div></section>
-        <section class="shear-chart-section"><h2>航线水平风切变</h2>
-          <div v-if="shearChartStatus === 'ready'" ref="shearChartEl" class="chart shear-chart"></div>
-          <p v-else class="empty-inline">{{ shearChartMessage }}</p>
-        </section>
-        <DepartureWindowsSection v-if="departureWindows?.active && specifiedTimePlan" :departure-windows="departureWindows" @window-cancel="$emit('window-cancel')" />
-        <details class="assessment-detail analysis-details">
-          <summary>详细信息</summary>
-          <dl class="detail-grid">
-            <dt>平均风速</dt><dd>{{ numberLabel(analysis?.mean_wind_speed) }} m/s</dd>
-            <dt>顺风占比</dt><dd>{{ numberLabel(analysis?.tailwind_ratio, 1) }}%</dd>
-            <dt>高风险比例</dt><dd>{{ numberLabel(analysis?.danger_ratio, 1) }}%</dd>
-            <dt>最长高风险航段</dt><dd>{{ numberLabel(analysis?.max_continuous_danger_km, 1) }} km</dd>
-            <dt>综合等级</dt><dd :style="{ color: riskColorMap[analysis?.risk_level] || '#fff' }">{{ analysis?.risk_level || '—' }}</dd>
-            <dt>风场时刻</dt><dd>{{ toBeijingTime(metadata?.valid_time, metadata?.valid_time_bj) }}</dd>
-            <dt>起报时间</dt><dd>{{ toBeijingTime(metadata?.cycle, metadata?.cycle_bj) }}</dd>
-            <dt>数据来源</dt><dd>{{ metadata?.source || '—' }}</dd>
-            <dt>高度</dt><dd>{{ metadata?.level || replay?.result?.level || '—' }}</dd>
-          </dl>
-        </details>
-      </template>
+          <template v-else>
+            <div class="core-metrics">
+              <div class="core-metric core-metric-with-icon"><span :title="analysis?.peak_wind_model ? '包含斜穿、网格边界及角点接触，按实际经过时刻取全程最大值' : ''">{{ analysis?.peak_wind_model ? '全程峰值风速' : '最大风速' }}</span><strong>{{ numberLabel(analysis?.max_wind_speed) }}<small>m/s</small></strong><WorkspaceIcon class="metric-icon" name="wind-speed" /></div>
+              <div class="core-metric core-metric-with-icon"><span>最大水平风切变</span><strong>{{ maxHorizontalWindShearDisplay.value }}<small v-if="maxHorizontalWindShearDisplay.unit">{{ maxHorizontalWindShearDisplay.unit }}</small></strong><WorkspaceIcon class="metric-icon" name="wind-shear" /></div>
+              <div class="core-metric core-metric-with-icon"><span>航线里程</span><strong>{{ numberLabel(analysis?.total_distance_km, 1) }}<small>km</small></strong><WorkspaceIcon class="metric-icon" name="route-distance" /></div>
+              <div class="core-metric core-metric-with-icon"><span>预计航时</span><strong class="duration-value">{{ flightDuration }}</strong><WorkspaceIcon class="metric-icon" name="flight-time" /></div>
+            </div>
+            <DepartureWindowsSection v-if="departureWindows?.active" :departure-windows="departureWindows" @window-cancel="$emit('window-cancel')" />
+          </template>
+        </div>
+      </section>
+      <section class="route-analysis">
+        <h2><WorkspaceIcon class="section-title-icon" name="wind-analysis" />航线风场分析</h2>
+        <div class="region-body" role="region" aria-label="航线风场分析" tabindex="0">
+          <template v-if="hasRoute">
+            <div class="wind-chart-section"><div class="region-caption">航线风速与顺逆风</div>
+              <p v-if="chartLoading" role="status">正在加载曲线…</p>
+              <p v-if="chartError" role="alert">{{ chartError }} <button @click="renderWindChart(); renderShearChart()">重试</button></p>
+              <div ref="windChartEl" class="chart wind-chart"></div></div>
+            <div class="shear-chart-section"><div class="region-caption">航线水平风切变</div>
+              <div v-if="shearChartStatus === 'ready'" ref="shearChartEl" class="chart shear-chart"></div>
+              <p v-else class="empty-inline">{{ shearChartMessage }}</p>
+            </div>
+            <details class="assessment-detail analysis-details">
+              <summary>详细信息</summary>
+              <dl class="detail-grid">
+                <dt>平均风速</dt><dd>{{ numberLabel(analysis?.mean_wind_speed) }} m/s</dd>
+                <dt>顺风占比</dt><dd>{{ numberLabel(analysis?.tailwind_ratio, 1) }}%</dd>
+                <dt>高风险比例</dt><dd>{{ numberLabel(analysis?.danger_ratio, 1) }}%</dd>
+                <dt>最长高风险航段</dt><dd>{{ numberLabel(analysis?.max_continuous_danger_km, 1) }} km</dd>
+                <dt>综合等级</dt><dd :style="{ color: riskColorMap[analysis?.risk_level] || '#fff' }">{{ analysis?.risk_level || '—' }}</dd>
+                <dt>风场时刻</dt><dd>{{ toBeijingTime(metadata?.valid_time, metadata?.valid_time_bj) }}</dd>
+                <dt>起报时间</dt><dd>{{ toBeijingTime(metadata?.cycle, metadata?.cycle_bj) }}</dd>
+                <dt>数据来源</dt><dd>{{ metadata?.source || '—' }}</dd>
+                <dt>高度</dt><dd>{{ metadata?.level || replay?.result?.level || '—' }}</dd>
+              </dl>
+            </details>
+          </template>
+          <p v-else class="empty-inline">航线生成后显示风速与水平风切变曲线。</p>
+        </div>
+      </section>
     </div>
   </div>
 </template>

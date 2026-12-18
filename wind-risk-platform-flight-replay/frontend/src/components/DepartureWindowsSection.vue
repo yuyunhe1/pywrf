@@ -11,7 +11,7 @@ const windowLength = item => item.start === item.end ? '指定时刻起飞' : du
 
 <template>
   <section class="departure-windows" aria-live="polite">
-    <h2>{{ departureWindows.result?.low_wind_certified ? '限定时间段内的低风窗口' : '未来可起飞窗口' }}</h2>
+    <div class="region-caption">{{ departureWindows.result?.low_wind_certified ? '限定时间段内的低风窗口' : '未来可起飞窗口' }}</div>
     <p class="current-departure" :style="{ color: currentDepartureDecision?.color }">现在起飞：{{ currentDepartureDecision?.level }}
       <span v-if="currentDepartureDecision?.level !== '允许通航'">{{ currentDepartureDecision?.message }}</span></p>
     <button v-if="departureWindows.loading && departureWindows.route?.v3 && !departureWindows.message" class="secondary" @click="$emit('window-cancel')">停止窗口计算</button>

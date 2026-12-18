@@ -43,6 +43,7 @@ function navigate(event, index) {
         <WorkspaceIcon :name="tab.id" />
         <span class="workspace-tab-label">{{ tab.label }}</span>
         <span class="workspace-tab-short" aria-hidden="true">{{ tab.short }}</span>
+        <span class="workspace-tab-signal" aria-hidden="true"></span>
       </button>
     </nav>
 

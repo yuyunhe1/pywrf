@@ -19,6 +19,11 @@ const paths = {
   settings: ['M4 6h16M4 12h16M4 18h16', 'M8 3v6M16 9v6M10 15v6'],
   layout: ['M3 4h18v16H3V4Z', 'M8 4v16M16 4v16'],
   logout: ['M11 4H4v16h7', 'M10 12h11m-4-4 4 4-4 4'],
+  'data-source': ['M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0', 'M3 6v12a9 3 0 0 0 18 0V6', 'M3 12a9 3 0 0 0 18 0'],
+  location: ['M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z', 'M12 7a3 3 0 1 0 0 6 3 3 0 1 0 0-6'],
+  distribution: ['M3 3v18h18', 'M7 17v-4h3v4M12 17V8h3v9M17 17V5h3v12'],
+  'route-search': ['M4 4h9M4 8h6M4 12h4', 'M3 3h13v4M3 3v18h8', 'M15 9a6 6 0 1 0 0 12 6 6 0 1 0 0-12', 'm19.2 19.2 3 3'],
+  'wind-analysis': ['M3 3v18h18', 'm6 15 4-4 4 3 6-7', 'M4 7h6a2 2 0 1 0-2-2'],
   arrow: ['M4 12h16m-6-6 6 6-6 6'],
 }
 </script>

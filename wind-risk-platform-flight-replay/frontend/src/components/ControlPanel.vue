@@ -1,5 +1,6 @@
 <script setup>
 import DepartureRangeDialog from './DepartureRangeDialog.vue'
+import WorkspaceIcon from './WorkspaceIcon.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { exportForRoute, routeDistanceKm } from '../utils/routeRecords'
 import { savedRouteFromExport } from '../utils/customRouteDrawing'
@@ -79,12 +80,9 @@ const vFocus = {
 const emit = defineEmits(['reload', 'clear-route', 'pick-start', 'pick-end', 'plan-route', 'cancel-plan', 'save-route', 'load-routes', 'delete-route', 'focus-area', 'import-route-file', 'draw-custom-route', 'recommend-range', 'export-route', 'notice', 'recommend-detour', 'detour-segment', 'detour-limit', 'cancel-recommendation'])
 const settingsOpen = defineModel('settingsOpen', { type: Boolean, default: false })
 const editingDeparture = ref(false)
-function chooseDepartureMode(event) {
-  if (event.target.value === 'now') props.planner.departureMode = 'now'
-  else {
-    event.target.value = props.planner.departureMode
-    editingDeparture.value = true
-  }
+function chooseDepartureMode(mode) {
+  if (mode === 'now') props.planner.departureMode = 'now'
+  else if (mode === 'scheduled') editingDeparture.value = true
 }
 function confirmDeparture(value) {
   props.planner.departureAt = value
@@ -95,9 +93,16 @@ const panelContentRef = ref()
 const tabScrollPositions = new Map()
 watch(() => props.activeTab, async (id, previous) => {
   const panel = panelContentRef.value
-  if (panel?.getClientRects().length) tabScrollPositions.set(previous, panel.scrollTop)
+  const previousTab = panel?.querySelector(`#control-tabpanel-${previous}`)
+  if (previousTab?.getClientRects().length) {
+    tabScrollPositions.set(previous, Array.from(previousTab.querySelectorAll('.region-body'), body => body.scrollTop))
+  }
   await nextTick()
-  if (props.activeTab === id && panel) panel.scrollTop = tabScrollPositions.get(id) || 0
+  if (props.activeTab !== id || !panel) return
+  const positions = tabScrollPositions.get(id) || []
+  panel.querySelectorAll(`#control-tabpanel-${id} > section > .region-body`).forEach((body, index) => {
+    body.scrollTop = positions[index] || 0
+  })
 })
 const specifiedPlanning = computed(() => props.planner.planning && props.planningEntry !== 'recommended')
 const rangePlanning = computed(() => props.planner.planning && props.planningEntry === 'recommended')
@@ -411,160 +416,189 @@ defineExpose({ refreshJsonDialog })
     <div ref="panelContentRef" class="panel-content">
       <div v-show="activeTab === 'weather'" id="control-tabpanel-weather" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-weather" tabindex="0">
       <!-- 1. 数据选择 -->
-      <section style="margin-top: 0;">
-        <h2>数据选择</h2>
-        <div class="grid-2">
-          <label>数据源
-            <el-select v-model="selection.source" class="glass-select" popper-class="glass-select-popper" filterable
-              clearable placeholder="请选择数据源" @clear="handleSourceClear">
-              <el-option v-for="item in dataSources" :key="item.value" :label="item.label" :value="item.value" />
+      <section class="wind-data-section">
+        <h2><WorkspaceIcon class="section-title-icon" name="data-source" />数据选择</h2>
+        <div class="region-body" role="region" aria-label="数据选择" tabindex="0">
+          <div class="grid-2">
+            <label>数据源
+              <el-select v-model="selection.source" class="glass-select" popper-class="glass-select-popper" filterable
+                clearable placeholder="请选择数据源" @clear="handleSourceClear">
+                <el-option v-for="item in dataSources" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </label>
+            <label>高度层
+              <input v-if="nativeLevel" :value="nativeLevel" readonly aria-label="当前 V3 风场高度" />
+              <el-select v-else v-model="selection.level" class="glass-select" popper-class="glass-select-popper" filterable
+                clearable placeholder="请选择高度层" @clear="handleLevelClear">
+                <el-option v-for="level in options.levels" :key="level" :label="level" :value="level" />
+              </el-select>
+            </label>
+          </div>
+          <label>单时刻风场选择
+            <el-select v-model="selection.validTime" class="glass-select" popper-class="glass-select-popper" filterable
+              clearable placeholder="请选择风场时刻" :disabled="!options.valid_times.length" @clear="handleValidTimeClear">
+              <el-option v-for="item in options.valid_times" :key="`${item.label}-${item.cycle}`" :label="item.label"
+                :value="item.label" />
             </el-select>
           </label>
-          <label>高度层
-            <input v-if="nativeLevel" :value="nativeLevel" readonly aria-label="当前 V3 风场高度" />
-            <el-select v-else v-model="selection.level" class="glass-select" popper-class="glass-select-popper" filterable
-              clearable placeholder="请选择高度层" @clear="handleLevelClear">
-              <el-option v-for="level in options.levels" :key="level" :label="level" :value="level" />
-            </el-select>
-          </label>
+          <p v-if="replayActive" class="subtle" style="font-size: 12px; line-height: 1.6;">底图当前跟随飞行回放时间。点击“加载风场”可查看这里选择的单时刻剖面。</p>
+          <div v-if="selection.source === 'wrf' && options.lookahead" class="subtle" role="status" style="margin-top: 8px; line-height: 1.6;">
+            <template v-if="!options.lookahead.available">
+              {{ options.lookahead.target_valid_time_bj }} 的 WRF 产物尚未就绪，每 10 分钟自动查询，当前显示已有数据。
+            </template>
+            <template v-if="options.remote_sync?.running">正在同步最新 WRF 风场，完成后自动更新。</template>
+            <template v-else-if="options.remote_sync?.last_error">同步暂未成功，将自动重试。</template>
+          </div>
+          <div id="wind-layer-label" class="field-label">风场图层</div>
+          <div class="segmented-control" role="group" aria-labelledby="wind-layer-label">
+            <button type="button" :class="{ active: layers.velocity }"
+              @click="layers.velocity = true; layers.heatmap = false">风向粒子流</button>
+            <button type="button" :class="{ active: layers.heatmap }"
+              @click="layers.heatmap = true; layers.velocity = false">风速热力图</button>
+          </div>
+          <button v-if="layers.heatmap" type="button" class="layer-toggle" role="switch"
+            :aria-checked="layers.mutation" @click="layers.mutation = !layers.mutation">
+            <span>水平风切变区域高亮</span><span class="layer-toggle-track" aria-hidden="true"></span>
+          </button>
+          <button class="primary wind-load-button"
+            :disabled="loading || !selection.source || !selection.level || !selection.validTime || !options.valid_times.length"
+            @click="$emit('reload')">{{ loading ? '加载中...' : '加载风场' }}</button>
         </div>
-        <label>单时刻风场选择
-          <el-select v-model="selection.validTime" class="glass-select" popper-class="glass-select-popper" filterable
-            clearable placeholder="请选择风场时刻" :disabled="!options.valid_times.length" @clear="handleValidTimeClear">
-            <el-option v-for="item in options.valid_times" :key="`${item.label}-${item.cycle}`" :label="item.label"
-              :value="item.label" />
-          </el-select>
-        </label>
-        <p v-if="replayActive" class="subtle" style="font-size: 12px; line-height: 1.6;">底图当前跟随飞行回放时间。点击“加载风场”可查看这里选择的单时刻剖面。</p>
-        <div v-if="selection.source === 'wrf' && options.lookahead" class="subtle" role="status" style="margin-top: 8px; line-height: 1.6;">
-          <template v-if="!options.lookahead.available">
-            {{ options.lookahead.target_valid_time_bj }} 的 WRF 产物尚未就绪，每 10 分钟自动查询，当前显示已有数据。
-          </template>
-          <template v-if="options.remote_sync?.running">正在同步最新 WRF 风场，完成后自动更新。</template>
-          <template v-else-if="options.remote_sync?.last_error">同步暂未成功，将自动重试。</template>
-        </div>
-        <div style="display: flex; justify-content: space-between; align-items: center; margin: 12px 0 8px;">
-          <h3 class="layer-section-title">风场图层</h3>
-        </div>
-        <div class="segmented-control" style="margin-bottom: 10px;">
-          <button type="button" :class="{ active: layers.velocity }"
-            @click="layers.velocity = true; layers.heatmap = false">风向粒子流</button>
-          <button type="button" :class="{ active: layers.heatmap }"
-            @click="layers.heatmap = true; layers.velocity = false">风速热力图</button>
-        </div>
-        <button v-if="layers.heatmap" type="button" class="layer-toggle" role="switch"
-          :aria-checked="layers.mutation" @click="layers.mutation = !layers.mutation">
-          <span>水平风切变区域高亮</span><span class="layer-toggle-track" aria-hidden="true"></span>
-        </button>
-        <button class="secondary"
-          :disabled="loading || !selection.source || !selection.level || !selection.validTime || !options.valid_times.length"
-          @click="$emit('reload')" style="margin-top: 8px;">{{ loading ? '加载中...' : '加载风场' }}</button>
       </section>
 
       <!-- 2. 区域选择 -->
       <section class="region-location">
 
-        <h2>区域定位</h2>
-        <div class="grid-3">
-          <label>片区选择
-            <el-select :model-value="areaSelection.region" class="glass-select" popper-class="glass-select-popper"
-              filterable clearable placeholder="请选择片区" @update:model-value="handleAreaChange('region', $event)"
-              @clear="handleAreaChange('region', '')">
-              <el-option v-for="item in areaPresets.region" :key="item.value" :label="item.label" :value="item.value" />
-            </el-select>
-          </label>
-          <label>省份选择
-            <el-select :model-value="areaSelection.province" class="glass-select" popper-class="glass-select-popper"
-              filterable clearable placeholder="请选择省份" @update:model-value="handleAreaChange('province', $event)"
-              @clear="handleAreaChange('province', '')">
-              <el-option v-for="item in areaPresets.province" :key="item.value" :label="item.label"
-                :value="item.value" />
-            </el-select>
-          </label>
-          <label>项目选择
-            <el-select :model-value="areaSelection.project" class="glass-select" popper-class="glass-select-popper"
-              filterable clearable placeholder="请选择项目" @update:model-value="handleAreaChange('project', $event)"
-              @clear="handleAreaChange('project', '')">
-              <el-option v-for="item in areaPresets.project" :key="item.value" :label="item.label"
-                :value="item.value" />
-            </el-select>
-          </label>
+        <h2><WorkspaceIcon class="section-title-icon" name="location" />区域定位</h2>
+        <div class="region-body" role="region" aria-label="区域定位" tabindex="0">
+          <div class="grid-3">
+            <label>片区选择
+              <el-select :model-value="areaSelection.region" class="glass-select" popper-class="glass-select-popper"
+                filterable clearable placeholder="请选择片区" @update:model-value="handleAreaChange('region', $event)"
+                @clear="handleAreaChange('region', '')">
+                <el-option v-for="item in areaPresets.region" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </label>
+            <label>省份选择
+              <el-select :model-value="areaSelection.province" class="glass-select" popper-class="glass-select-popper"
+                filterable clearable placeholder="请选择省份" @update:model-value="handleAreaChange('province', $event)"
+                @clear="handleAreaChange('province', '')">
+                <el-option v-for="item in areaPresets.province" :key="item.value" :label="item.label"
+                  :value="item.value" />
+              </el-select>
+            </label>
+            <label>项目选择
+              <el-select :model-value="areaSelection.project" class="glass-select" popper-class="glass-select-popper"
+                filterable clearable placeholder="请选择项目" @update:model-value="handleAreaChange('project', $event)"
+                @clear="handleAreaChange('project', '')">
+                <el-option v-for="item in areaPresets.project" :key="item.value" :label="item.label"
+                  :value="item.value" />
+              </el-select>
+            </label>
+          </div>
+          <div id="control-actions-weather"></div>
         </div>
       </section>
-
       </div>
       <div v-show="activeTab === 'specified'" id="control-tabpanel-specified" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-specified" tabindex="0">
       <section class="route-planning-section" :inert="drawingActive" :aria-disabled="drawingActive">
-        <div class="section-heading"><h2>指定时间规划航线</h2><button class="text-button danger-text" @click="$emit('clear-route')">清除航线</button></div>
-        <label>航线名称<input v-model="planner.name" type="text" maxlength="120" placeholder="请输入航线名称" /></label>
-        <div class="route-endpoints">
-        <label class="route-endpoint is-start">起点<div class="input-group"><input v-model="planner.startText" type="text" placeholder="经度, 纬度" />
-          <button type="button" class="primary pick-endpoint" :aria-pressed="picking === 'start'"
-            @click="$emit('pick-start')">{{ picking === 'start' ? '选点中' : '选起点' }}</button></div></label>
-        <label class="route-endpoint is-end">终点<div class="input-group"><input v-model="planner.endText" type="text" placeholder="经度, 纬度" />
-          <button type="button" class="primary pick-endpoint" :aria-pressed="picking === 'end'"
-            @click="$emit('pick-end')">{{ picking === 'end' ? '选点中' : '选终点' }}</button></div></label>
+        <div class="section-heading"><h2><WorkspaceIcon class="section-title-icon" name="planning" />航线任务设置</h2><button class="text-button danger-text" @click="$emit('clear-route')">清除航线</button></div>
+        <div class="region-body" role="region" aria-label="航线任务设置" tabindex="0">
+          <label>航线名称<input v-model="planner.name" type="text" maxlength="120" placeholder="请输入航线名称" /></label>
+          <div class="route-endpoints">
+          <label class="route-endpoint is-start">起点<div class="input-group"><input v-model="planner.startText" type="text" placeholder="经度, 纬度" />
+            <button type="button" class="secondary pick-endpoint" :aria-pressed="picking === 'start'"
+              @click="$emit('pick-start')">{{ picking === 'start' ? '选点中' : '选起点' }}</button></div></label>
+          <label class="route-endpoint is-end">终点<div class="input-group"><input v-model="planner.endText" type="text" placeholder="经度, 纬度" />
+            <button type="button" class="secondary pick-endpoint" :aria-pressed="picking === 'end'"
+              @click="$emit('pick-end')">{{ picking === 'end' ? '选点中' : '选终点' }}</button></div></label>
+          </div>
         </div>
-        <label>起飞时间（北京时间）<select :value="planner.departureMode" aria-label="规划起飞方式" @change="chooseDepartureMode">
-          <option value="now">现在起飞</option><option value="scheduled">选择未来起飞时间</option>
-        </select></label>
-        <button v-if="planner.departureMode === 'scheduled'" type="button" class="secondary" aria-label="修改规划起飞时间（北京时间）" @click="editingDeparture = true">{{ planner.departureAt.replace('T',' ') || '选择起飞时间' }}</button>
-        <DepartureRangeDialog v-if="editingDeparture" single :options="options" :selection="selection"
-          :previous="{ departureStartAt:planner.departureAt }" @cancel="editingDeparture = false" @confirm="confirmDeparture" />
-        <label>规划策略<el-select v-model="planner.strategy" class="glass-select" popper-class="glass-select-popper">
-          <el-option v-for="item in planningStrategies" :key="item.value" :label="item.label" :value="item.value" />
-        </el-select></label>
-        <button v-if="!specifiedPlanning" class="primary" :disabled="loading || savingRoute || !planner.startText || !planner.endText" @click="$emit('plan-route', {forceReplan:Boolean(planningStatus?.cache_hit)})">{{ planningStatus?.cache_hit ? '重新优化航线' : '规划航线' }}</button>
-        <button v-else class="secondary" :disabled="planningStatus?.stopping" @click="$emit('cancel-plan')">{{ planningStatus?.stopping ? '正在停止规划…' : '停止当前规划' }}</button>
+      </section>
+      <section class="route-departure-section" :inert="drawingActive" :aria-disabled="drawingActive">
+        <h2><WorkspaceIcon class="section-title-icon" name="flight" />起飞与规划</h2>
+        <div class="region-body" role="region" aria-label="起飞与规划" tabindex="0">
+          <label>起飞时间（北京时间）<el-select :model-value="planner.departureMode" class="glass-select" popper-class="glass-select-popper"
+            aria-label="规划起飞方式" @update:model-value="chooseDepartureMode">
+            <el-option label="现在起飞" value="now" />
+            <el-option label="选择未来起飞时间" value="scheduled" />
+          </el-select></label>
+          <button v-if="planner.departureMode === 'scheduled'" type="button" class="secondary" aria-label="修改规划起飞时间（北京时间）" @click="editingDeparture = true">{{ planner.departureAt.replace('T',' ') || '选择起飞时间' }}</button>
+          <DepartureRangeDialog v-if="editingDeparture" single :options="options" :selection="selection"
+            :previous="{ departureStartAt:planner.departureAt }" @cancel="editingDeparture = false" @confirm="confirmDeparture" />
+          <label>规划策略<el-select v-model="planner.strategy" class="glass-select" popper-class="glass-select-popper">
+            <el-option v-for="item in planningStrategies" :key="item.value" :label="item.label" :value="item.value" />
+          </el-select></label>
+          <button v-if="!specifiedPlanning" class="primary" :disabled="loading || savingRoute || !planner.startText || !planner.endText" @click="$emit('plan-route', {forceReplan:Boolean(planningStatus?.cache_hit)})">{{ planningStatus?.cache_hit ? '重新优化航线' : '规划航线' }}</button>
+          <button v-else class="secondary" :disabled="planningStatus?.stopping" @click="$emit('cancel-plan')">{{ planningStatus?.stopping ? '正在停止规划…' : '停止当前规划' }}</button>
+          <div id="control-actions-specified"></div>
+        </div>
       </section>
       </div>
 
       <div v-show="activeTab === 'recommended'" id="control-tabpanel-recommended" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-recommended" tabindex="0">
+      <section class="route-recommendation-drawing">
+        <h2><WorkspaceIcon class="section-title-icon" name="route-distance" />航线设置</h2>
+        <div class="region-body" role="region" aria-label="航线设置" tabindex="0">
+          <button class="primary" :disabled="drawingSaving || drawingActive" @click="$emit('draw-custom-route')">自定义绘制航线</button>
+        </div>
+      </section>
       <section class="route-recommendation-section">
-        <h2>推荐最佳起飞时间</h2>
-        <button class="primary" :disabled="drawingSaving || drawingActive" @click="$emit('draw-custom-route')">自定义绘制航线</button>
-        <template v-if="recommendationRange.requiredWaypoints.length && !drawingActive">
-          <p>{{ recommendationRange.name }} · {{ recommendationRange.requiredWaypoints.length }} 个必经航点</p>
-          <button v-if="!rangePlanning" class="primary" :disabled="savingRoute" @click="$emit('recommend-range')">选择时间段并重新推荐</button>
-          <button v-else class="secondary" @click="$emit('cancel-plan')">停止推荐，保留已确认航线</button>
-        </template>
-        <template v-if="recommendationBaseline && !drawingActive && !rangePlanning">
-          <p>{{ recommendationBaseline.name }} · {{ recommendationBaseline.points.length }} 个固定航点</p>
-          <label>绕行航段（相邻航点）
-            <select :value="detourSegment" aria-label="绕行航段" @change="$emit('detour-segment', Number($event.target.value))">
-              <option v-for="(_, index) in recommendationBaseline.points.slice(1)" :key="index" :value="index">航点 {{ index + 1 }} → {{ index + 2 }}</option>
-            </select>
-          </label>
-          <label>允许增加里程上限（%）<input :value="maxDetourPercent" aria-label="允许绕行增加里程百分比" type="number" min="0" step="10" @change="$emit('detour-limit', Number($event.target.value))" /></label>
-          <button v-if="!recommending" class="primary" :disabled="!Number.isFinite(maxDetourPercent) || maxDetourPercent < 0" @click="$emit('recommend-detour')">推荐绕行</button>
-          <button v-else class="secondary" @click="$emit('cancel-recommendation')">停止推荐，保留已确认方案</button>
-        </template>
+        <h2><WorkspaceIcon class="section-title-icon" name="recommended" />起飞推荐</h2>
+        <div class="region-body" role="region" aria-label="起飞推荐" tabindex="0">
+          <template v-if="recommendationRange.requiredWaypoints.length && !drawingActive">
+            <p>{{ recommendationRange.name }} · {{ recommendationRange.requiredWaypoints.length }} 个必经航点</p>
+            <button v-if="!rangePlanning" class="primary" :disabled="savingRoute" @click="$emit('recommend-range')">选择时间段并重新推荐</button>
+            <button v-else class="secondary" @click="$emit('cancel-plan')">停止推荐，保留已确认航线</button>
+          </template>
+          <template v-if="recommendationBaseline && !drawingActive && !rangePlanning">
+            <p>{{ recommendationBaseline.name }} · {{ recommendationBaseline.points.length }} 个固定航点</p>
+            <label>绕行航段（相邻航点）
+              <select :value="detourSegment" aria-label="绕行航段" @change="$emit('detour-segment', Number($event.target.value))">
+                <option v-for="(_, index) in recommendationBaseline.points.slice(1)" :key="index" :value="index">航点 {{ index + 1 }} → {{ index + 2 }}</option>
+              </select>
+            </label>
+            <label>允许增加里程上限（%）<input :value="maxDetourPercent" aria-label="允许绕行增加里程百分比" type="number" min="0" step="10" @change="$emit('detour-limit', Number($event.target.value))" /></label>
+            <button v-if="!recommending" class="primary" :disabled="!Number.isFinite(maxDetourPercent) || maxDetourPercent < 0" @click="$emit('recommend-detour')">推荐绕行</button>
+            <button v-else class="secondary" @click="$emit('cancel-recommendation')">停止推荐，保留已确认方案</button>
+          </template>
+          <p v-if="!drawingActive && !recommendationRange.requiredWaypoints.length && !recommendationBaseline" class="empty-inline">请先绘制航线。</p>
+          <div id="control-actions-recommended"></div>
+        </div>
       </section>
       </div>
 
       <div v-show="activeTab === 'history'" id="control-tabpanel-history" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-history" tabindex="0">
+      <section class="route-history-search">
+        <div class="section-heading"><h2><WorkspaceIcon class="section-title-icon" name="route-search" />航线查询</h2><button class="text-button" @click="openJsonDialog">更多...</button></div>
+        <div class="region-body" role="region" aria-label="航线查询" tabindex="0">
+          <input v-model="historySearch" type="search" class="history-search" aria-label="搜索历史航线" placeholder="搜索航线名称" />
+        </div>
+      </section>
       <section class="route-history-section">
-        <div class="section-heading"><h2>历史航线</h2><button class="text-button" @click="openJsonDialog">更多...</button></div>
-        <input v-model="historySearch" type="search" class="history-search" aria-label="搜索历史航线" placeholder="搜索航线名称" />
-        <div class="route-list">
-          <p v-if="!savedRoutes.length" class="empty-inline">暂无保存的航线</p>
-          <p v-else-if="!filteredRoutes.length" class="empty-inline">未找到匹配航线</p>
-          <article v-for="route in filteredRoutes" :key="route.route_id" class="saved-route" :data-route-id="route.route_id">
-            <button class="saved-route-button ghost" @click="$emit('plan-route', route)">
-              <span class="saved-route-name" :title="route.name">{{ route.name }}</span>
-              <span class="saved-route-meta">{{ (route.source || 'wrf').toUpperCase() }} · {{ route.level }} · {{ route.distanceText }}</span>
-              <span class="saved-route-date">{{ formatRouteDate(route.created_at) }}</span>
-            </button>
-            <div class="saved-route-actions">
-              <el-popover trigger="click" :width="172" popper-class="route-export-popover">
-                <template #reference><button class="text-button" title="导出航线">导出</button></template>
-                <div class="route-export-options"><button class="route-export-option" @click="exportSavedRoute(route, 'json')">导出 JSON</button>
-                  <button class="route-export-option" @click="exportSavedRoute(route, 'waypoints')">导出航点文件</button></div>
-              </el-popover>
-              <button class="text-button" title="回放航线" @click="$emit('plan-route', route)">回放</button>
-              <button class="text-button danger-text" title="删除航线" @click="$emit('delete-route', route.route_id)">删除</button>
-            </div>
-          </article>
+        <div class="section-heading"><h2><WorkspaceIcon class="section-title-icon" name="history" />历史航线</h2><span class="section-heading-meta">{{ savedRoutes.length }} 条</span></div>
+        <div class="region-body" role="region" aria-label="历史航线" tabindex="0">
+          <div class="route-list">
+            <p v-if="!savedRoutes.length" class="empty-inline">暂无保存的航线</p>
+            <p v-else-if="!filteredRoutes.length" class="empty-inline">未找到匹配航线</p>
+            <article v-for="route in filteredRoutes" :key="route.route_id" class="saved-route" :data-route-id="route.route_id">
+              <button class="saved-route-button ghost" @click="$emit('plan-route', route)">
+                <span class="saved-route-name" :title="route.name">{{ route.name }}</span>
+                <span class="saved-route-meta">{{ (route.source || 'wrf').toUpperCase() }} · {{ route.level }} · {{ route.distanceText }}</span>
+                <span class="saved-route-date">{{ formatRouteDate(route.created_at) }}</span>
+              </button>
+              <div class="saved-route-actions">
+                <el-popover trigger="click" :width="172" popper-class="route-export-popover">
+                  <template #reference><button class="text-button" title="导出航线">导出</button></template>
+                  <div class="route-export-options"><button class="route-export-option" @click="exportSavedRoute(route, 'json')">导出 JSON</button>
+                    <button class="route-export-option" @click="exportSavedRoute(route, 'waypoints')">导出航点文件</button></div>
+                </el-popover>
+                <button class="text-button" title="回放航线" @click="$emit('plan-route', route)">回放</button>
+                <button class="text-button danger-text" title="删除航线" @click="$emit('delete-route', route.route_id)">删除</button>
+              </div>
+            </article>
+          </div>
+          <div id="control-actions-history"></div>
         </div>
       </section>
       </div>
@@ -573,13 +607,13 @@ defineExpose({ refreshJsonDialog })
         title="参数配置" width="min(470px, calc(100vw - 24px))">
       <div class="workspace settings-content">
       <section class="flight-settings-section">
-        <h2>飞行参数</h2>
+        <h2><WorkspaceIcon class="section-title-icon" name="settings" />飞行参数</h2>
         <label v-if="nativeLevel || planner.algorithm === 'wrf_v3'">固定空速 (m/s)<input value="10" type="number" disabled /></label>
         <label v-else>平均对地速度 (m/s)<input v-model.number="flightSettings.averageGroundSpeedMps" type="number" min="0" step="any" /></label>
       </section>
 
       <section class="advanced-settings">
-        <h2>规划与风险参数</h2>
+        <h2><WorkspaceIcon class="section-title-icon" name="decision" />规划与风险参数</h2>
         <div>
           <div :inert="drawingActive">
             <label>规划算法<el-select v-model="planner.algorithm" class="glass-select" popper-class="glass-select-popper">
@@ -610,24 +644,27 @@ defineExpose({ refreshJsonDialog })
       </div>
       </el-dialog>
     </div>
-    <footer v-if="!drawingActive && (activeTab === 'specified' || planner.planning)" class="planning-actions">
-      <div v-if="planningStatus?.label" class="planning-progress" role="status">
-        <strong>{{ planningStatus.label }}</strong><span v-if="Number.isFinite(planningStatus.elapsed)">已用时 {{ Math.floor(planningStatus.elapsed) }} 秒</span>
-      </div>
-      <p v-if="Number.isFinite(planningStatus?.queue_wait_seconds)" class="planning-message">排队 {{ planningStatus.queue_wait_seconds.toFixed(1) }}s · 快照准备 {{ (planningStatus.preparation_seconds || 0).toFixed(1) }}s</p>
-      <p v-if="planner.planningMessage && !planner.planning" class="planning-message">{{ planner.planningMessage }}</p>
-      <button v-if="planner.planning" class="secondary" @click="$emit('cancel-plan')">{{ planner.points.length ? '停止优化，保留当前航线' : '取消规划' }}</button>
-      <div v-if="activeTab === 'specified'" class="grid-2">
-        <button class="ghost" :disabled="!planner.points.length || savingRoute || savedCurrent || previewingRecommendation" @click="$emit('save-route')">{{ previewingRecommendation ? '采用后可保存' : savingRoute ? '保存中…' : savedCurrent ? '已保存' : '保存航线' }}</button>
-        <el-popover trigger="click" :width="180" popper-class="route-export-popover" :disabled="!savedCurrent || savingRoute || previewingRecommendation">
-          <template #reference><span :title="previewingRecommendation ? '采用并保存后可导出' : savedCurrent ? '导出当前已保存版本' : '请先保存当前航线'" class="export-trigger"><button class="ghost" :disabled="!savedCurrent || savingRoute || previewingRecommendation">导出</button></span></template>
-          <div class="route-export-options"><button class="route-export-option" @click="$emit('export-route', 'json')">导出 JSON</button>
-            <button class="route-export-option" @click="$emit('export-route', 'waypoints')">导出航点文件</button></div>
-        </el-popover>
-      </div>
-      <p v-if="activeTab === 'specified' && saveError" class="save-error" role="alert">{{ saveError }}</p>
-    </footer>
-    <div v-if="drawingActive" class="drawing-panel-note">正在绘制航线，请使用地图下方工具栏完成绘制。</div>
+    <!-- The shared planning and save actions belong to the active second region. -->
+    <Teleport defer :to="`#control-actions-${activeTab}`">
+      <footer v-if="!drawingActive && (activeTab === 'specified' || planner.planning)" class="planning-actions">
+        <div v-if="planningStatus?.label" class="planning-progress" role="status">
+          <strong>{{ planningStatus.label }}</strong><span v-if="Number.isFinite(planningStatus.elapsed)">已用时 {{ Math.floor(planningStatus.elapsed) }} 秒</span>
+        </div>
+        <p v-if="Number.isFinite(planningStatus?.queue_wait_seconds)" class="planning-message">排队 {{ planningStatus.queue_wait_seconds.toFixed(1) }}s · 快照准备 {{ (planningStatus.preparation_seconds || 0).toFixed(1) }}s</p>
+        <p v-if="planner.planningMessage && !planner.planning" class="planning-message">{{ planner.planningMessage }}</p>
+        <button v-if="planner.planning" class="secondary" @click="$emit('cancel-plan')">{{ planner.points.length ? '停止优化，保留当前航线' : '取消规划' }}</button>
+        <div v-if="activeTab === 'specified'" class="grid-2">
+          <button class="ghost" :disabled="!planner.points.length || savingRoute || savedCurrent || previewingRecommendation" @click="$emit('save-route')">{{ previewingRecommendation ? '采用后可保存' : savingRoute ? '保存中…' : savedCurrent ? '已保存' : '保存航线' }}</button>
+          <el-popover trigger="click" :width="180" popper-class="route-export-popover" :disabled="!savedCurrent || savingRoute || previewingRecommendation">
+            <template #reference><span :title="previewingRecommendation ? '采用并保存后可导出' : savedCurrent ? '导出当前已保存版本' : '请先保存当前航线'" class="export-trigger"><button class="ghost" :disabled="!savedCurrent || savingRoute || previewingRecommendation">导出</button></span></template>
+            <div class="route-export-options"><button class="route-export-option" @click="$emit('export-route', 'json')">导出 JSON</button>
+              <button class="route-export-option" @click="$emit('export-route', 'waypoints')">导出航点文件</button></div>
+          </el-popover>
+        </div>
+        <p v-if="activeTab === 'specified' && saveError" class="save-error" role="alert">{{ saveError }}</p>
+      </footer>
+      <div v-if="drawingActive" class="drawing-panel-note">正在绘制航线，请使用地图下方工具栏完成绘制。</div>
+    </Teleport>
   </div>
 </template>
 
