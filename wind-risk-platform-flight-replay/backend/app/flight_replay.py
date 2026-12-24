@@ -1,17 +1,18 @@
 """Timed fixed-route profiles using exactly the departure-window weather model."""
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import math
 
 import numpy as np
 
-from .departure_windows import _geometry, prepare_evaluation, describe_evaluation
+from .departure_windows import _geometry, prepare_evaluation, describe_departure
 from .wind_time import frame_boundaries, WIND_TIME_STEP_SECONDS, WIND_TIME_MODEL
 from .gfs_provider import _current_utc
 from .route_service import haversine_km, risk_name
 from .wrf_timeline import ForecastDataset, get_dataset, iso, load_dataset, load_gfs_dataset, vector_at, cell_vector
-from .grid_coverage import cell_visits, shear_contacts, SPATIAL_RISK_MODEL
+from .grid_coverage import axes, cell_visits, shear_contacts, SPATIAL_RISK_MODEL
+from .wind_shear import profile_with_route_extent
 
 COLORS = {"一级风": "#28c76f", "二级风": "#f4c95d", "三级风": "#ff9f43",
           "四级风": "#ea5455", "大于四级": "#9b51e0", "数据不足": "#94a3b8"}
@@ -74,26 +75,18 @@ def build_profile(route: dict, request, dataset: ForecastDataset) -> dict:
     shear_limit = shear.horizontal.hard_delta_wind_vector_ms if shear.enabled and shear.horizontal.enabled and shear.horizontal.hard_constraint_enabled else None
     # Publication validates this voyage, not every possible future departure.
     # Fixed-route windows still evaluate the complete pinned horizon separately.
-    selected = set()
-    for index, (stamp, _) in enumerate(dataset.frames):
-        if departure <= stamp <= departure + geometry.duration:
-            selected.add(index)
-    before = [i for i, (stamp, _) in enumerate(dataset.frames) if stamp <= departure]
-    after = [i for i, (stamp, _) in enumerate(dataset.frames) if stamp >= departure + geometry.duration]
-    if before:
-        selected.add(before[-1])
-    if after:
-        selected.add(after[0])
-    evaluation_frames = [dataset.frames[i] for i in sorted(selected)]
-    evaluation = prepare_evaluation(geometry.points, evaluation_frames, speed, thresholds.danger, shear_limit,
+    times = dataset.frame_stamps
+    lo = max(0, bisect_right(times, departure) - 1)
+    hi = bisect_left(times, departure + geometry.duration) + 1
+    evaluation_frames = dataset.frames[lo:hi]
+    evaluation = prepare_evaluation(geometry.points, evaluation_frames, speed, thresholds.max_route_wind_speed_mps, shear_limit,
                                     dataset.coverage_start, dataset.coverage_end, source=dataset.source,
-                                    wind_time_model=dataset.time_model)
+                                    wind_time_model=dataset.time_model, only_departure=departure)
     if dataset.error:
         evaluation.data_error=dataset.error
-    description = describe_evaluation(evaluation, request.departure_at, speed)
-    decision = description["current_departure"]
+    issues = evaluation.issues
+    decision = describe_departure(evaluation, departure, speed, issues)
     decision["reason"] = decision["reason"].replace("按当前时刻起飞", "按所选时间起飞")
-    issues = [issue for issue in evaluation.issues if issue.departure.contains(departure)]
     cuts = geometry.cuts(dataset)
     cuts.update(stamp - departure for stamp in frame_boundaries(departure, departure + geometry.duration))
     cuts.update(stamp - departure for stamp, _ in dataset.frames if 0 < stamp - departure < geometry.duration)
@@ -113,16 +106,22 @@ def build_profile(route: dict, request, dataset: ForecastDataset) -> dict:
         if matching:
             return "blocked", risk_name(math.hypot(*vector), thresholds), matching[0].reason
         magnitude = math.hypot(*vector)
-        if magnitude >= thresholds.danger:
-            return "blocked", risk_name(magnitude, thresholds), f"风速达到或超过 {thresholds.danger:g} m/s 硬上限"
+        if magnitude >= thresholds.max_route_wind_speed_mps:
+            return "blocked", risk_name(magnitude, thresholds), f"风速达到或超过 {thresholds.max_route_wind_speed_mps:g} m/s 硬上限"
         return "allowed", risk_name(magnitude, thresholds), "未触发风速或水平风切变硬约束"
 
-    segments = []
-    for a, b in zip(sorted(cuts), sorted(cuts)[1:]):
+    grid = dataset.frames[0][1] if dataset.frames else None
+    prepared = axes(grid) if grid is not None else None
+    segments, midpoints = [], []
+    ordered_cuts = sorted(cuts)
+    for a, b in zip(ordered_cuts, ordered_cuts[1:]):
         if b <= a:
             continue
-        lon, lat, _ = geometry.at((a + b) / 2)
-        status, risk, reason = classify((a + b) / 2, vector_at(dataset, departure + (a + b) / 2, lon, lat))
+        middle = (a + b) / 2
+        lon, lat, heading = geometry.at(middle)
+        vector = vector_at(dataset, departure + middle, lon, lat, prepared_axes=prepared)
+        midpoints.append((heading, vector))
+        status, risk, reason = classify(middle, vector)
         segments.append({"start_seconds": a, "end_seconds": b,
                          "points": [list(geometry.at(a)[:2]), list(geometry.at(b)[:2])],
                          "status": status, "risk": risk, "reason": reason,
@@ -138,7 +137,7 @@ def build_profile(route: dict, request, dataset: ForecastDataset) -> dict:
     samples = []
     for offset in sorted(sample_cuts):
         lon, lat, heading = geometry.at(offset)
-        vector = vector_at(dataset, departure + offset, lon, lat)
+        vector = vector_at(dataset, departure + offset, lon, lat, prepared_axes=prepared)
         status, risk, reason = classify(offset, vector)
         u, v = vector if vector else (None, None)
         samples.append({"lon": lon, "lat": lat, "distance_km": offset * speed / 1000,
@@ -152,7 +151,6 @@ def build_profile(route: dict, request, dataset: ForecastDataset) -> dict:
     # Wind shear is a spatial difference at ONE time, never the difference
     # between two samples encountered at different times.
     shear_profile, events = [], []
-    grid = dataset.frames[0][1] if dataset.frames else None
     contacts = ()
     if grid is not None:
         try:
@@ -196,11 +194,8 @@ def build_profile(route: dict, request, dataset: ForecastDataset) -> dict:
     known = [s["wind_speed"] for s in samples if s["wind_speed"] is not None]
     known_duration, weighted_wind, tailwind_duration, high_duration = 0.0, 0.0, 0.0, 0.0
     continuous_high = max_high = 0.0
-    for segment in segments:
+    for segment, (heading, vector) in zip(segments, midpoints):
         length = segment["end_seconds"] - segment["start_seconds"]
-        middle = (segment["start_seconds"] + segment["end_seconds"]) / 2
-        lon, lat, heading = geometry.at(middle)
-        vector = vector_at(dataset, departure + middle, lon, lat)
         if vector is not None:
             magnitude = math.hypot(*vector)
             known_duration += length
@@ -228,7 +223,7 @@ def build_profile(route: dict, request, dataset: ForecastDataset) -> dict:
                 "wind_shear": {"enabled": shear_limit is not None, "max_horizontal_wind_shear": shear_max,
                                "horizontal_shear_warning_count": sum(event["type"]=="shear" for event in events),
                                "horizontal_shear_evaluation_count": len(shear_profile),
-                               "horizontal_wind_shear_profile": shear_profile}}
+                               "horizontal_wind_shear_profile": profile_with_route_extent(shear_profile, geometry.distance / 1000)}}
     bbox = [min(p[0] for p in geometry.points), min(p[1] for p in geometry.points),
             max(p[0] for p in geometry.points), max(p[1] for p in geometry.points)]
     return {"route_id": route["route_id"], "route_name": route["name"], "dataset_id": dataset.dataset_id,

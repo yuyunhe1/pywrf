@@ -47,7 +47,7 @@ export function rangeSelectionResult(card, profile, workflow, now=Date.now()) {
 export function createRangeRecommendationSelection({requestProfile,onState,onSelect,onPause=()=>{},onDefault=()=>false,
   onError=()=>{},now=Date.now,maxCachedProfiles=3}) {
   let workflow, intentId, currentId, committedId, pendingId, pendingKey, controller, activeProfile, activeKey, appliedKey
-  let generation=0, disposed=false, lastGroup, lastRevision=-1
+  let generation=0, disposed=false, lastGroup, lastRevision=-1, failedDefault
   const cache=new Map()
   const find = id => workflow?.recommendations?.find(card=>card.id===id)
   const first = () => workflow?.recommendations?.find(card=>isCurrentRangeCard(card,workflow,now()))
@@ -76,8 +76,12 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
       return false
     }
     const key=rangeCardProfileKey(card)
-    if(pendingId===id && pendingKey===key) return false
+    if(pendingId===id && pendingKey===key) {
+      if(manual) {intentId=id;emit()}
+      return false
+    }
     if(currentId===id && activeKey===key && appliedKey===viewKey(card,workflow)) {
+      if(pendingId) abort()
       intentId=manual ? id : undefined;committedId=intentId;emit();return true
     }
     const previousIntent=intentId,previousId=currentId
@@ -90,12 +94,12 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
       const profile=cache.get(key) || await requestProfile(card,signal)
       if(disposed || request!==generation || signal.aborted) return false
       const latest=find(id)
-      if(!isCurrentRangeCard(latest,workflow,now()) || rangeCardProfileKey(latest)!==key || !manual && first()?.id!==id) {
+      if(!isCurrentRangeCard(latest,workflow,now()) || rangeCardProfileKey(latest)!==key || !intentId && first()?.id!==id) {
         restoreDefault('所选方案已更新，请选择当前方案。');return false
       }
       pendingId=undefined;pendingKey=undefined
       apply(latest,profile)
-      committedId=manual ? id : undefined;put(key,profile)
+      committedId=intentId;failedDefault=undefined;put(key,profile)
       return true
     } catch(reason) {
       if(disposed || request!==generation || signal.aborted) return false
@@ -107,7 +111,10 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
       emit()
       onError(reason.message || '切换方案失败，请重试。')
       if(!intentId && !currentId && manual) restoreDefault()
-      else if(!manual) {currentId=undefined;emit()}
+      else if(!manual) {
+        failedDefault=[key, workflow.selection_revision]
+        if(!currentId && previousId) onDefault(workflow)
+      }
       return false
     }
   }
@@ -123,7 +130,7 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
       if(disposed) return
       if(value?.mode!=='departure_range' || value.stage==='forecast_changed') {this.reset();return}
       const group=groupKey(value),revision=value.selection_revision ?? -1
-      if(group!==lastGroup) {this.reset();lastGroup=group}
+      if(group!==lastGroup) {if(currentId) onDefault(workflow);this.reset();lastGroup=group}
       else if(revision<lastRevision) return
       lastRevision=revision;workflow=value
       if(intentId) {
@@ -136,13 +143,29 @@ export function createRangeRecommendationSelection({requestProfile,onState,onSel
             try {apply(card,activeProfile)} catch(reason) {restoreDefault(reason.message)}
           } else emit()
         } else void select(intentId,true)
-      } else if(pendingId && pendingId!==first()?.id) {
-        restoreDefault()
-      } else emit()
+      } else {
+        const card=first()
+        if(!card) {
+          if(currentId || pendingId) restoreDefault()
+          return
+        }
+        const key=rangeCardProfileKey(card)
+        if(pendingKey===key) return
+        if(activeProfile && activeKey===key) {
+          if(pendingId) {abort();emit()}
+          if(appliedKey!==viewKey(card,workflow)) {
+            try {apply(card,activeProfile)} catch(reason) {restoreDefault(reason.message)}
+          }
+          return
+        }
+        // Progress-only snapshots do not refetch a failed profile in a tight loop.
+        if(failedDefault?.[0]===key && failedDefault[1]===revision) return
+        return select(card.id,false)
+      }
     },
     reset() {
       abort();cache.clear();workflow=undefined;intentId=undefined;committedId=undefined;currentId=undefined;lastGroup=undefined;lastRevision=-1
-      activeProfile=undefined;activeKey=undefined;appliedKey=undefined;emit()
+      activeProfile=undefined;activeKey=undefined;appliedKey=undefined;failedDefault=undefined;emit()
     },
     cancelPending(){abort();intentId=committedId;cache.clear();emit()},
     dispose(){this.reset();disposed=true},

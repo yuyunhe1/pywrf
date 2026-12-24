@@ -90,7 +90,7 @@ class TemporalWeather:
                     fraction = offset / 3600
                     value = np.hypot(previous.u + fraction * du, previous.v + fraction * dv)
                     minimum = np.minimum(minimum, np.where(np.isfinite(value), value, np.inf))
-        risk = np.clip((minimum - request.thresholds.safe) / max(1e-9, request.thresholds.danger - request.thresholds.safe), 0, 1)
+        risk = np.clip((minimum - request.thresholds.safe) / max(1e-9, request.thresholds.max_route_wind_speed_mps - request.thresholds.safe), 0, 1)
         risk[~np.isfinite(minimum)] = 0
         self.minimum_cost = self.config.weights.alpha_distance + self.config.weights.beta_wind * risk
 
@@ -103,7 +103,7 @@ class TemporalWeather:
                 if other is not None:
                     u, v = u - float(grid.u[other]), v - float(grid.v[other])
                 values.append((u, v))
-            cache[key] = _unsafe_vectors(self.times, values, self.request.thresholds.danger if other is None else self.shear_limit,self.dataset.time_model)
+            cache[key] = _unsafe_vectors(self.times, values, self.request.thresholds.max_route_wind_speed_mps if other is None else self.shear_limit,self.dataset.time_model)
         return cache[key]
 
     def edge(self, start, end):
@@ -282,7 +282,7 @@ class TemporalPlanner:
         start_wind = vector_at(self.weather.dataset, departure, *self.start)
         if start_wind is None:
             raise ValueError("起飞时刻的起点缺少可用风场，无法规划完整航程")
-        if math.hypot(*start_wind) >= self.weather.request.thresholds.danger:
+        if math.hypot(*start_wind) >= self.weather.request.thresholds.max_route_wind_speed_mps:
             raise ValueError("起飞时刻的起点风速达到硬上限，无法起飞")
         self.prepare_heuristic()
         last_time = self.weather.times[-1]

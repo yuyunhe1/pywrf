@@ -16,6 +16,7 @@ import time
 
 import numpy as np
 
+from .candidate_previews import CandidatePreviews
 from .departure_windows import Interval, _complement, _intersection, _merge
 from .planning_control import checkpoint, search_progress
 from .planning_limits import DEFAULT_MAX_TEMPORAL_LABELS, integer_setting, memory_pressure, process_peak_memory_mb
@@ -188,7 +189,7 @@ class SegmentedPlanner:
         self.stats = dict(forward_expanded=0, backward_expanded=0, forward_labels=0, backward_labels=0,
                           connection_attempts=0, complete_candidates=0, eta_calibrations=0,
                           reverse_windows_enabled=0, retained_suffix_alternatives=0,
-                          max_forward_segment_seconds=0., first_feasible_seconds=None)
+                          max_forward_segment_seconds=0., first_feasible_seconds=None, validation_submissions=0)
         self.stats.update(search_domain_bbox=list(bbox),
                           search_domain_grid_cells=(len(self.graph.rows) * len(self.graph.cols)
                                                     if isinstance(self.graph, NativeGraph) else None),
@@ -199,6 +200,8 @@ class SegmentedPlanner:
         self.reverse_queue, self.alternative_queue = [], []
         self.serial = itertools.count()
         self.best, self.best_cost = None, math.inf
+        self.candidate_previews = (CandidatePreviews(weather)
+            if getattr(weather.request, "include_candidate_previews", False) else None)
         self.best_stamp = None
         self.eta_hint = self.departure + self.forward_bound(self.graph.start, self.start) * 1000 / weather.speed
         self.tried, self.calibrated = set(), set()
@@ -343,8 +346,10 @@ class SegmentedPlanner:
         if len(clean) < 2 or key in self.tried:
             return
         self.tried.add(key)
+        self.stats["validation_submissions"] += 1
         cost = self.weather.route_cost(clean)
         if not math.isfinite(cost) or self.accept is None and cost >= self.best_cost - 1e-9:
+            self.record_candidate_preview(clean)
             return
         distance = math.fsum(self.distance(a, b) for a, b in zip(clean, clean[1:]))
         candidate = dict(points=clean, distance_km=distance, objective_cost=cost, planner_type=self.algorithm,
@@ -354,6 +359,7 @@ class SegmentedPlanner:
         # Independent full-voyage validation occurs before accepting or pruning.
         accepted = self.accept(candidate) if self.accept else candidate
         if accepted is None or accepted.get("analysis", {}).get("navigation_allowed", True) is False:
+            self.record_candidate_preview(clean)
             return
         self.best = accepted
         self.best_cost = accepted.get("objective_cost", cost)
@@ -363,6 +369,10 @@ class SegmentedPlanner:
         self.stats["complete_candidates"] += 1
         if self.stats["first_feasible_seconds"] is None:
             self.stats["first_feasible_seconds"] = time.monotonic() - self.began
+
+    def record_candidate_preview(self, points):
+        if self.best is None and self.candidate_previews is not None:
+            self.candidate_previews.consider(points)
 
     @property
     def expanded(self):
@@ -467,18 +477,26 @@ class SegmentedPlanner:
                 if node in settled or (len(kernel.rhs) >= capacity and node not in kernel.rhs):
                     continue
                 end = self.graph.point(node)
-                edge = self.weather.edge(label.point, end)
+                known_cost = kernel.rhs.get(node, math.inf)
+                # Same dominance test as offer(), before constructing closed-cell
+                # geometry or reading wind. Only this bounded proposal queue is
+                # keyed by node; the main search still keeps distinct arrivals.
+                length = self.distance(label.point, end)
+                distance = label.distance + length
+                lower = distance if by_distance else label.cost + length * self.weather.config.weights.alpha_distance
+                if lower >= known_cost:
+                    continue
                 remaining = self.forward_bound(node, end)
-                distance = label.distance + edge.distance_km
                 if distance_limit is not None and distance + remaining > distance_limit + 1e-8:
                     continue
-                arrival = label.stamp + edge.duration
+                arrival = label.stamp + length * 1000 / self.weather.speed
                 if arrival + remaining * 1000 / self.weather.speed > self.finish + 1e-6:
                     continue
+                edge = self.weather.edge(label.point, end)
                 if not edge.allowed(label.stamp):
                     continue
                 cost = distance if by_distance else label.cost + self.weather.cost(edge, label.stamp)
-                if cost >= kernel.rhs.get(node, math.inf):
+                if cost >= known_cost:
                     continue
                 hint = remaining
                 if not by_distance:
@@ -589,14 +607,15 @@ class SegmentedPlanner:
         if not force and now - self.last_progress < 1.:
             return
         self.last_progress = now
-        if getattr(self.weather.request, "optimize_during_display", False):
-            # The page draws only certified routes. Reconstructing both sets of
-            # prefix/suffix polylines and serialising every frame time is unnecessary.
+        if getattr(self.weather.request, "optimize_during_display", False) or self.candidate_previews is not None:
+            # Keep the ranked complete candidates separate from partial search frontiers.
             counts = {key:self.stats[key] for key in FIRST_SEARCH_COUNTERS if key in self.stats}
             counts.update(expanded_nodes=self.expanded, elapsed_seconds=now-self.began,
                           arrival_labels=self.stats["forward_labels"]+self.stats["backward_labels"],
                           weather={"full_field_load_seconds":self.weather.stats["full_field_load_seconds"]})
-            search_progress({"model":MODEL, "forward":[], "backward":[], "statistics":counts})
+            cards = self.candidate_previews.cards if self.best is None and self.candidate_previews is not None else ()
+            search_progress({"model": MODEL, "forward": [], "backward": [],
+                             "statistics": counts, "candidate_previews": cards})
             return
         def representatives(labels, side):
             result, seen = [], set()

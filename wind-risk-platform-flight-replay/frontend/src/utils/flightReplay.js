@@ -3,6 +3,7 @@ import { createWindRequestCache } from './windRequestCache.js'
 // Native WRF holds real ten-minute frames; legacy/GFS interpolate U/V only.
 export const PARTICLE_MAP_UPDATE_INTERVAL_SECONDS = 30 * 60
 export const NATIVE_WRF_TIME_MODEL = 'NATIVE_WRF_TEN_MINUTE_HOLD_V1'
+export const FLIGHT_REPLAY_RATES = [300, 600, 900, 1200]
 
 export const formatReplayTime = (value) => {
   if (!value || !Number.isFinite(Date.parse(value))) return '—'
@@ -57,19 +58,18 @@ export const interpolateWindFrames = (left, right, at) => {
   const a = left.velocity.map((value) => value.data)
   const b = right.velocity.map((value) => value.data)
   if (a.length !== 2 || b.length !== 2 || [...a, ...b].some((data) => data.length !== count)) return null
-  const u = [], v = [], speed = []
+  const u = new Array(count), v = new Array(count), speed = new Array(count)
   let minimum = Infinity, maximum = -Infinity
   for (let i = 0; i < count; i += 1) {
-    const required = alpha === 0 ? [a[0][i], a[1][i]] : alpha === 1 ? [b[0][i], b[1][i]]
-      : [a[0][i], a[1][i], b[0][i], b[1][i]]
-    if (!required.every(Number.isFinite)) {
-      u.push(null); v.push(null); speed.push(null)
+    if ((alpha !== 1 && (!Number.isFinite(a[0][i]) || !Number.isFinite(a[1][i]))) ||
+        (alpha !== 0 && (!Number.isFinite(b[0][i]) || !Number.isFinite(b[1][i])))) {
+      u[i] = v[i] = speed[i] = null
       continue
     }
-    u.push(alpha === 0 ? a[0][i] : alpha === 1 ? b[0][i] : a[0][i] + alpha * (b[0][i] - a[0][i]))
-    v.push(alpha === 0 ? a[1][i] : alpha === 1 ? b[1][i] : a[1][i] + alpha * (b[1][i] - a[1][i]))
+    u[i] = alpha === 0 ? a[0][i] : alpha === 1 ? b[0][i] : a[0][i] + alpha * (b[0][i] - a[0][i])
+    v[i] = alpha === 0 ? a[1][i] : alpha === 1 ? b[1][i] : a[1][i] + alpha * (b[1][i] - a[1][i])
     const magnitude = Math.hypot(u[i], v[i])
-    speed.push(magnitude)
+    speed[i] = magnitude
     minimum = Math.min(minimum, magnitude)
     maximum = Math.max(maximum, magnitude)
   }
@@ -124,7 +124,7 @@ export const createFlightReplayController = ({ requestProfile, requestFrame, req
   prefetchFrames = 2, frameCacheBytes = 16 * 1024 * 1024, requireMapReady = false }) => {
   let mapInterval = Number.isFinite(mapUpdateIntervalSeconds) && mapUpdateIntervalSeconds > 0 ? mapUpdateIntervalSeconds : 0
   const initial = () => ({ active: false, mode: 'flight', loading: false, error: '', notice: '',
-    result: null, departureAt: null, seconds: 0, playing: false, rate: 60,
+    result: null, departureAt: null, seconds: 0, playing: false, rate: 600,
     mapWind: null, mapHeatmap: null, mapTime: null, mapLoading: false, mapError: '', mapUpdateIntervalSeconds: mapInterval,
     pendingMapKey: null, pendingMapTime: null, pendingMapWind: null, pendingMapHeatmap: null, mapKey: null })
   let state = initial(), context, signature, generation = 0, seekGeneration = 0

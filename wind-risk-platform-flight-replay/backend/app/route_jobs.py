@@ -8,12 +8,32 @@ from datetime import datetime
 import math
 from threading import Event, RLock, Thread
 from time import monotonic
+from typing import Callable
 from uuid import uuid4
 
 from .planning_control import PlanningCancelled, PlanningTimedOut, PlanningFinished, checkpoint, planning_scope
 from .planning_limits import DEFAULT_TIMEOUT_SECONDS
 
 TERMINAL = {"completed", "timed_out", "cancelled", "failed"}
+POLL_OWNER_HEADER = "X-Planning-Owner"
+AWAITING_FUTURE_CONFIRMATION = 'awaiting_future_confirmation'
+COMPARISON_SECONDS = {'specified_time': 5., 'departure_range': 10.}
+
+
+class ComparisonSignal(Event):
+    """Enforce the first acceptance's cutoff even without a poll or monitor tick."""
+    def __init__(self, seconds):
+        super().__init__()
+        self.seconds = seconds
+        self.cutoff = None
+
+    def is_set(self):
+        return super().is_set() or (self.cutoff is not None and monotonic() >= self.cutoff)
+
+
+@dataclass(frozen=True)
+class PlanningPause:
+    resume: Callable[[], dict | None]
 
 
 class PlanningQueueFull(Exception):
@@ -91,6 +111,7 @@ class RouteJob:
     route_quality: dict | None = None
     quality_retry_deadline: float | None = None
     finish_after_quality: bool = False
+    continuation: PlanningPause | None = None
 
 
 class RouteJobManager:
@@ -109,6 +130,10 @@ class RouteJobManager:
         job.status = status
         job.message = message
         job.finished = monotonic()
+        job.continuation = None
+        if isinstance(job.finish_requested, ComparisonSignal) and job.result:
+            # The last polled revision may represent an earlier incumbent.
+            job.revision += 1
         if job.result and job.search_progress and job.search_progress.get("statistics"):
             job.result.setdefault("planning_diagnostics", {})["final_observed_search"] = deepcopy(job.search_progress["statistics"])
             job.revision += 1
@@ -125,6 +150,7 @@ class RouteJobManager:
     def _expire(self, job):
         if job.status not in TERMINAL and job.client_instance_id and monotonic() - job.owner_last_seen >= self.owner_timeout_seconds:
             job.cancel.set()
+            job.finish_reason = 'owner_timeout'
             if job.client_request_sequence is not None: job.release_results=True
             if job.future is not None:
                 job.future.cancel()
@@ -133,7 +159,8 @@ class RouteJobManager:
             job.cancel.set()
             self._finish(job, "timed_out", "规划达到时限，保留已找到的最佳航线" if job.result else "规划达到时限，尚未找到可行航线")
         if job.status not in TERMINAL and job.comparison_deadline is not None and monotonic() >= job.comparison_deadline:
-            job.finish_reason = job.finish_reason or 'display_budget_elapsed'
+            job.finish_reason = job.finish_reason or ('comparison_complete' if isinstance(
+                job.finish_requested, ComparisonSignal) else 'display_budget_elapsed')
             job.finish_requested.set()
         if job.status not in TERMINAL and job.finish_after_quality and (
             job.quality_retry_deadline is None or monotonic() >= job.quality_retry_deadline):
@@ -146,7 +173,8 @@ class RouteJobManager:
                 self._expire(job)
                 if job.finished and now - job.finished > self.retention_seconds and job.future.done():
                     del self.jobs[key]
-            if sum(not job.future.done() for job in self.jobs.values()) >= self.capacity:
+            if sum(not job.future.done() or job.status == AWAITING_FUTURE_CONFIRMATION
+                   for job in self.jobs.values()) >= self.capacity:
                 raise PlanningQueueFull()
             job = RouteJob(str(uuid4()), now + self.timeout_seconds)
             job.client_instance_id = getattr(request, "client_instance_id", None)
@@ -154,7 +182,10 @@ class RouteJobManager:
             job.owner_last_seen = now
             job.preparation_seconds = preparation_seconds
             job.on_finish = on_finish
-            if getattr(request, 'optimize_during_display', False) and not getattr(request, 'stop_on_first_feasible', False):
+            if (getattr(request, 'compare_before_drawing', False) and request.mode in COMPARISON_SECONDS
+                    and not request.stop_on_first_feasible):
+                job.finish_requested = ComparisonSignal(COMPARISON_SECONDS[request.mode])
+            elif getattr(request, 'optimize_during_display', False) and not getattr(request, 'stop_on_first_feasible', False):
                 job.display_segment_seconds = request.display_segment_seconds
                 if getattr(request, 'mode', 'specified_time') == 'specified_time' and getattr(request, 'planner_type', None) != 'wrf_v3':
                     job.display_history = deque()
@@ -220,6 +251,16 @@ class RouteJobManager:
             job = self.jobs[job_id]
             return job.status not in TERMINAL and job.owner_generation == generation
 
+    @staticmethod
+    def _accepted(job):
+        if job.first_feasible_elapsed_seconds is not None:
+            return
+        accepted_at = monotonic()
+        job.first_feasible_elapsed_seconds = accepted_at - job.created
+        if isinstance(job.finish_requested, ComparisonSignal):
+            job.comparison_deadline = min(job.deadline, accepted_at + job.finish_requested.seconds)
+            job.finish_requested.cutoff = job.comparison_deadline
+
     def _publish(self, job, result, *, final=False):
         checkpoint()
         score = candidate_score(result)
@@ -233,8 +274,8 @@ class RouteJobManager:
             if job.status in TERMINAL:
                 return
             if job.score is None or score < job.score:
-                if score[0] == 0 and job.first_feasible_elapsed_seconds is None:
-                    job.first_feasible_elapsed_seconds = monotonic() - job.created
+                if score[0] == 0:
+                    self._accepted(job)
                 if score[0] == 0 and job.display_segment_seconds is not None and (not job.result or job.result['points'] != result['points']):
                     departure = datetime.fromisoformat(result['departure_at'].replace('Z', '+00:00')).timestamp()
                     duration = result['flight_profile']['flight_duration_seconds']
@@ -267,6 +308,14 @@ class RouteJobManager:
                 job.message = "正在寻找首条可行航线"
             with planning_scope(job.deadline, job.cancel, progress=lambda value: self._progress(job, value), finish=job.finish_requested):
                 result = compute(request, publish=lambda candidate: self._publish(job, candidate))
+                if isinstance(result, PlanningPause):
+                    with self.lock:
+                        self._expire(job)
+                        if job.status not in TERMINAL:
+                            job.continuation = result
+                            job.status = AWAITING_FUTURE_CONFIRMATION
+                            job.route_quality = job.quality_retry_deadline = None
+                    return
                 self._publish(job, result, final=True)
             with self.lock:
                 if job.status not in TERMINAL:
@@ -274,8 +323,11 @@ class RouteJobManager:
         except PlanningFinished:
             with self.lock:
                 if job.status not in TERMINAL and job.score and job.score[0] == 0:
-                    job.result['planning_termination'] = job.finish_reason or 'display_finished'
-                    job.result['planning_message'] = '分段展示结束，已固定当前已验收的最佳航线'
+                    comparing = isinstance(job.finish_requested, ComparisonSignal)
+                    job.result['planning_termination'] = job.finish_reason or ('comparison_complete' if comparing else 'display_finished')
+                    job.result['planning_message'] = ('起飞时间比较完成，已确定推荐方案' if job.result.get('mode') == 'departure_range' else
+                                                      '航线比较完成，已确定本次最佳航线' if comparing else
+                                                      '分段展示结束，已固定当前已验收的最佳航线')
                     self._finish(job, 'completed', job.result['planning_message'])
         except PlanningCancelled:
             with self.lock:
@@ -304,13 +356,23 @@ class RouteJobManager:
                 job.route_quality=deepcopy({k:v for k,v in quality.items() if k!='retry_until_monotonic'})
                 job.quality_retry_deadline=quality.get('retry_until_monotonic') if quality['status']=='searching_alternative' else None
                 job.message=quality['message']
-                if job.quality_retry_deadline is not None and job.comparison_deadline is not None:
+                if job.quality_retry_deadline is not None and job.display_segment_seconds is not None and job.comparison_deadline is not None:
                     job.comparison_deadline=min(job.deadline,max(job.comparison_deadline,job.quality_retry_deadline))
                 if job.finish_after_quality and job.quality_retry_deadline is None: job.finish_requested.set()
             if not quality and monotonic() - job.progress_updated < 1.: return
             job.search_progress = deepcopy(value)
             job.progress_revision += 1
             job.progress_updated = monotonic()
+
+    def poll_snapshot(self, job_id, *revisions, owner=None):
+        """Only a successful HTTP read by the creating page renews this submission."""
+        with self.lock:
+            state = self.snapshot(job_id, *revisions)  # Checks expiry before accepting a late poll.
+            job = self.jobs[job_id]
+            if (job.status not in TERMINAL and job.client_instance_id and job.client_request_sequence is not None
+                    and owner == f"{job.client_instance_id}:{job.client_request_sequence}"):
+                job.owner_last_seen = monotonic()
+            return state
 
     def snapshot(self, job_id, since_revision=None, since_progress_revision=None):
         with self.lock:
@@ -321,11 +383,18 @@ class RouteJobManager:
             history = job.display_history
             while history and since_revision is not None and history[0][0] <= since_revision:
                 history.popleft()
+            comparing = isinstance(job.finish_requested, ComparisonSignal)
+            # Transmit the first verified profile for reconnect/cancel recovery,
+            # then only the final one. Intermediate improvements stay in memory.
+            sent_first = comparing and job.status == 'running' and (since_revision or 0) > 0
+            changed = since_revision != job.revision and not sent_first
             return {
                 "job_id": job.job_id,
                 "status": job.status,
                 "revision": job.revision,
-                "result": deepcopy(job.result) if since_revision != job.revision else None,
+                "result": deepcopy(job.result) if changed else None,
+                **({'comparison_remaining_seconds': max(0., job.comparison_deadline - monotonic())}
+                   if comparing and job.comparison_deadline is not None else {}),
                 **({"display_updates": [deepcopy(preview) for _, preview in history]} if history is not None else {}),
                 "has_result": job.result is not None,
                 "feasible": bool(job.score is not None and job.score[0] == 0),
@@ -334,6 +403,7 @@ class RouteJobManager:
                 "timeout_seconds": self.timeout_seconds,
                 "progress_revision": job.progress_revision,
                 "owner_timeout_seconds": self.owner_timeout_seconds if job.client_instance_id else None,
+                **({'cancel_reason': 'owner_timeout'} if job.status == 'cancelled' and job.finish_reason == 'owner_timeout' else {}),
                 "compute_finished": bool(job.future is not None and job.future.done()),
                 "finish_requested": job.finish_requested.is_set(),
                 "route_quality": ({**deepcopy(job.route_quality), 'remaining_seconds':max(0.,(job.quality_retry_deadline or monotonic())-monotonic())}

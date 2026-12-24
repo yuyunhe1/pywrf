@@ -144,7 +144,7 @@ class WeatherViews:
                 self.misses.pop(key,None)
         # Verify the display revision after pinning so replacing an input file
         # between rendering and planning cannot silently change the forecast.
-        result = await self.catalog(owner,source,{"auto_download":"false"})
+        result = await self.catalog(owner,source,{"auto_download":"false", "purpose":"planning"})
         if not result.is_success or result.json().get("forecast_revision")!=revision:
             raise HTTPException(409,"地图预报版本已更新，请刷新风场时刻后重新规划")
 

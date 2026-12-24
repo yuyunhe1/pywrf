@@ -20,6 +20,7 @@ from .wrf_timeline import get_dataset, wind_frame, wind_frame_arrays
 from . import wind_frames
 from . import wind_warmup
 from .weather_revision import forecast_revision, planning_revision_check
+from .planning_http import job_response
 from .route_context import geometry_route
 from . import gfs_provider
 from .temporal_plan_service import compute_temporal_plan, is_temporal, prepare_temporal_request
@@ -338,7 +339,7 @@ from .route_options import (
 )
 from .routing import plan_route
 from .planning_control import checkpoint, planning_scope, stage_budget, PlanningStageExpired, PlanningTimedOut
-from .route_jobs import RouteJobManager, PlanningQueueFull, candidate_score
+from .route_jobs import RouteJobManager, PlanningQueueFull, candidate_score, POLL_OWNER_HEADER
 from . import route_storage, wrf_cache_provider, v3_native, v3_service, gfs_downloader
 from .models import V3WindowRequest, V3ProfileRequest
 from .route_service import (
@@ -369,7 +370,7 @@ route_jobs = RouteJobManager(workers=max(1, _int_env("ROUTE_PLAN_WORKERS", 1)),
 app.add_event_handler("shutdown", lambda: route_jobs.shutdown())
 from .direction_pool import warm_direction_pool, shutdown_direction_pool
 from .recommendations import RecommendationJobManager
-from .models import RecommendationJobRequest
+from .models import FutureSearchDecision, RecommendationJobRequest
 recommendation_jobs = RecommendationJobManager(workers=1,capacity=8,
     timeout_seconds=route_jobs.timeout_seconds,owner_timeout_seconds=route_jobs.owner_timeout_seconds)
 app.add_event_handler('shutdown',recommendation_jobs.shutdown)
@@ -382,7 +383,7 @@ app.add_event_handler("shutdown", wrf_cache_provider.stop_polling)
 app.add_event_handler("shutdown", gfs_downloader.stop_polling)
 app.add_event_handler("shutdown", v3_native.stop_polling)
 app.add_event_handler("shutdown", v3_service.shutdown)
-app.add_event_handler('startup', wind_warmup.schedule)
+app.add_event_handler('startup', wind_warmup.start)
 app.add_event_handler('shutdown', wind_warmup.shutdown)
 app.add_middleware(
     CORSMiddleware,
@@ -542,7 +543,7 @@ def apply_navigation_decision(analysis: dict, thresholds) -> dict:
     hard_wind_risk = bool(
         max_wind_speed is not None
         and math.isfinite(float(max_wind_speed))
-        and float(max_wind_speed) >= float(thresholds.danger)
+        and float(max_wind_speed) >= float(thresholds.max_route_wind_speed_mps)
     )
     prohibited = bool(endpoint_block or horizontal_shear_risk or hard_wind_risk)
 
@@ -551,7 +552,7 @@ def apply_navigation_decision(analysis: dict, thresholds) -> dict:
     elif horizontal_shear_risk:
         reason = "存在达到硬约束阈值的水平风切变，禁止通航。"
     elif hard_wind_risk:
-        reason = f"航线最大风速达到或超过 {float(thresholds.danger):g} m/s，禁止通航。"
+        reason = f"航线最大风速达到或超过 {float(thresholds.max_route_wind_speed_mps):g} m/s，禁止通航。"
     else:
         reason = "航线未触发风速或水平风切变硬约束，允许通航。"
 
@@ -938,11 +939,14 @@ def times(
     refresh_files: bool = Query(default=False, alias="refresh"),
     auto_download: bool = True,
     source: str | None = None,
+    purpose: str | None = None,
 ):
     """Return cycles, forecast hours, and AGL levels discovered from existing GFS files."""
     if refresh_files:
         refresh(source)
-    result = availability(source, auto_download=auto_download)
+    # Page cache checks need identity, not hundreds of map menu entries.
+    version_only = purpose == 'planning' and not auto_download and not refresh_files and source in ('wrf', 'gfs')
+    result = {'source': source} if version_only else availability(source, auto_download=auto_download)
     result['planning_runtime_id']=PLANNING_RUNTIME_ID
     result['server_time']=gfs_provider._current_utc().isoformat()
     # Cheap source identity: syncing an unchanged index must not invalidate
@@ -951,7 +955,10 @@ def times(
         result['forecast_revision']=forecast_revision(source)
     except (OSError,ValueError,KeyError):
         result['forecast_revision']=None
-    if source == "wrf":
+    if version_only and source == 'wrf':
+        if result['forecast_revision']:
+            result['wind_time_model'] = wrf_cache_provider.load_index().get('wind_time_model')
+    elif source == "wrf":
         result["v3_native"] = v3_native.status()
     return result
 
@@ -1266,7 +1273,7 @@ def compute_route_plan(request: RoutePlanRequest, publish=None, dataset=None):
             raw_grid,
             request.start,
             request.end,
-            float(request.thresholds.danger),
+            float(request.thresholds.max_route_wind_speed_mps),
         )
         if endpoint_block is not None:
             return endpoint_blocked_route_response(
@@ -1481,10 +1488,13 @@ def create_recommendation_job(request: RecommendationJobRequest):
 
 
 @app.get('/api/route/recommendation/jobs/{job_id}')
-def get_recommendation_job(job_id:str,since_revision:int|None=None,since_progress_revision:int|None=None,
+def get_recommendation_job(job_id:str,request:Request,since_revision:int|None=None,since_progress_revision:int|None=None,
                            since_workflow_revision:int|None=None):
-    try: return recommendation_jobs.snapshot(job_id,since_revision,since_progress_revision,since_workflow_revision)
+    try:
+        state = recommendation_jobs.poll_snapshot(job_id,since_revision,since_progress_revision,since_workflow_revision,
+                                                  owner=request.headers.get(POLL_OWNER_HEADER))
     except KeyError as exc: raise HTTPException(status_code=404,detail='推荐任务不存在或已过期') from exc
+    return job_response(request, state)
 
 
 @app.delete('/api/route/planning-clients/{client_id}')
@@ -1498,11 +1508,24 @@ def cancel_recommendation_job(job_id:str):
     except KeyError as exc: raise HTTPException(status_code=404,detail='推荐任务不存在或已过期') from exc
 
 
+@app.post('/api/route/recommendation/jobs/{job_id}/future-decision', status_code=202)
+def decide_future_search(job_id: str, decision: FutureSearchDecision, request: Request):
+    try:
+        return recommendation_jobs.decide_future_search(job_id, decision, request.headers.get(POLL_OWNER_HEADER))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail='推荐任务不存在或已过期') from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post('/api/route/recommendation/jobs/{job_id}/finish', status_code=202)
-def finish_recommendation_job(job_id: str):
-    try: return recommendation_jobs.finish_job(job_id)
+def finish_recommendation_job(job_id: str, request: Request):
+    try: state = recommendation_jobs.finish_job(job_id)
     except KeyError as exc: raise HTTPException(status_code=404, detail='推荐任务不存在或已过期') from exc
     except ValueError as exc: raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job_response(request, state, status_code=202)
 
 
 @app.websocket('/api/route/recommendation/jobs/{job_id}/owner')
@@ -1530,12 +1553,14 @@ async def own_recommendation_job(websocket:WebSocket,job_id:str):
 
 
 @app.get("/api/route/plan/jobs/{job_id}")
-def get_route_plan_job(job_id: str, since_revision: int | None = Query(default=None, ge=0),
+def get_route_plan_job(job_id: str, request: Request, since_revision: int | None = Query(default=None, ge=0),
                        since_progress_revision: int | None = Query(default=None, ge=0)):
     try:
-        return route_jobs.snapshot(job_id, since_revision, since_progress_revision)
+        state = route_jobs.poll_snapshot(job_id, since_revision, since_progress_revision,
+                                         owner=request.headers.get(POLL_OWNER_HEADER))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="规划任务不存在或已过期") from exc
+    return job_response(request, state)
 
 
 @app.websocket("/api/route/plan/jobs/{job_id}/owner")
@@ -1563,7 +1588,7 @@ async def own_route_plan_job(websocket: WebSocket, job_id: str):
         await websocket.close()
     except (WebSocketDisconnect, KeyError, asyncio.TimeoutError, RuntimeError, ValueError):
         # A lost transport may reconnect; only explicit cancellation or the
-        # independent lease monitor ends the job. Polling does not renew it.
+        # independent lease monitor ends the job. The owner's HTTP polls can also renew it.
         return
 
 
@@ -1657,12 +1682,13 @@ def route_decision(request: RouteDecisionRequest):
             request.start,
             request.end,
             candidates,
-            max_wind_speed_threshold=request.max_wind_speed_threshold,
+            max_wind_speed_threshold=(request.max_wind_speed_threshold if "max_wind_speed_threshold" in request.model_fields_set
+                                      else request.thresholds.max_route_wind_speed_mps),
             max_rain_threshold=request.max_rain_threshold,
             min_agl_height=request.min_agl_height,
             planner_type=request.planner_type,
             max_cumulative_cost=request.max_cumulative_cost,
-            planner_hard_max_wind_speed=7.9,
+            planner_hard_max_wind_speed=request.thresholds.max_route_wind_speed_mps,
             thresholds=request.thresholds,
         )
     except ValueError as exc:

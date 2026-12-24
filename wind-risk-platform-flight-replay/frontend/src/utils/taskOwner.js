@@ -15,15 +15,24 @@ export function createTaskOwner({ target = globalThis.window, Socket = globalThi
     unschedule(state.timer)
     state.socket?.close()
   }
-  const attach = (id, base = '/api/route/plan/jobs') => {
-    if (leaving) { cancelKeepalive(id, base); return () => {} }
-    const state = { retry: 500, base }
+  const attach = (id, base = '/api/route/plan/jobs', submission) => {
+    if (leaving || (submission && (submission.client_instance_id !== clientId || submission.client_request_sequence !== sequence))) {
+      cancelKeepalive(id, base); return () => {}
+    }
+    const state = { retry: 500, base, sequence }
     const attachedClientId = clientId
     jobs.set(id, state)
-    const connect = () => {
+    const reconnect = () => {
       if (jobs.get(id) !== state || leaving) return
+      state.timer = schedule(connect, state.retry)
+      state.retry = Math.min(5000, state.retry * 2)
+    }
+    const connect = () => {
+      if (jobs.get(id) !== state || leaving || !Socket) return
       const protocol = target.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const socket = new Socket(`${protocol}//${target.location.host}${base}/${encodeURIComponent(id)}/owner`)
+      let socket
+      try { socket = new Socket(`${protocol}//${target.location.host}${base}/${encodeURIComponent(id)}/owner`) }
+      catch { reconnect(); return } // HTTP polling remains available when sockets are blocked.
       state.socket = socket
       socket.onopen = () => {
         if (jobs.get(id) !== state || leaving) return
@@ -37,11 +46,7 @@ export function createTaskOwner({ target = globalThis.window, Socket = globalThi
           if (value.type === 'heartbeat') socket.send(JSON.stringify({ type: 'ack', seq: value.seq }))
         } catch { /* malformed messages do not renew a lease */ }
       }
-      socket.onclose = () => {
-        if (jobs.get(id) !== state || leaving) return
-        state.timer = schedule(connect, state.retry)
-        state.retry = Math.min(5000, state.retry * 2)
-      }
+      socket.onclose = reconnect
       socket.onerror = () => socket.close()
     }
     connect()
@@ -56,9 +61,11 @@ export function createTaskOwner({ target = globalThis.window, Socket = globalThi
     for (const id of [...jobs.keys()]) { cancelKeepalive(id); detach(id) }
   }
   const resume = () => { if (leaving) { leaving = false; clientId = uuid();sequence=0 } }
+  const pollHeaders = id => !leaving && sequence > 0 && jobs.get(id)?.sequence === sequence
+    ? { 'X-Planning-Owner': `${clientId}:${sequence}` } : {}
   target?.addEventListener('pagehide', leave)
   target?.addEventListener('pageshow', resume)
-  return { get clientId() { return clientId }, nextSequence:()=>++sequence, attach, leave,
+  return { get clientId() { return clientId }, nextSequence:()=>++sequence, attach, pollHeaders, leave,
     dispose() { leave(); target?.removeEventListener('pagehide', leave); target?.removeEventListener('pageshow', resume) } }
 }
 

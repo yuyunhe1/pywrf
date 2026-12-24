@@ -106,6 +106,15 @@ export const createWindSpeedCanvasLayer = (windSpeed, options = {}) => {
       const cells = windGridWindow(this.windSpeed.header, [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()])
       if (!cells) return
       const { westEdge, northEdge, colStart, colEnd, rowStart, rowEnd } = cells
+      // Both paint passes share the same projected grid. Projecting every
+      // cell twice was particularly expensive at the nationwide GFS zoom.
+      const columns = []
+      for (let col = colStart; col <= colEnd; col++) {
+        const west = westEdge + col * dx
+        const x1 = this.map.latLngToLayerPoint([la1, west]).x - topLeft.x
+        const x2 = this.map.latLngToLayerPoint([la1, west + dx]).x - topLeft.x
+        columns[col] = { x: Math.floor(x1), width: Math.ceil(x2 - x1) + 1 }
+      }
 
       for (let row = rowStart; row <= rowEnd; row += 1) {
         const north = northEdge - row * dy
@@ -120,12 +129,8 @@ export const createWindSpeedCanvasLayer = (windSpeed, options = {}) => {
             const inRange = this.options.filterRanges.some(([min, max]) => speed >= min && speed <= max)
             if (!inRange) continue
           }
-          const west = westEdge + col * dx
-          const east = west + dx
-          const x1 = this.map.latLngToLayerPoint([la1, west]).x - topLeft.x
-          const x2 = this.map.latLngToLayerPoint([la1, east]).x - topLeft.x
           context.fillStyle = interpolateColor(speed)
-          context.fillRect(Math.floor(x1), Math.floor(y1), Math.ceil(x2 - x1) + 1, Math.ceil(y2 - y1) + 1)
+          context.fillRect(columns[col].x, Math.floor(y1), columns[col].width, Math.ceil(y2 - y1) + 1)
         }
       }
 
@@ -190,14 +195,9 @@ export const createWindSpeedCanvasLayer = (windSpeed, options = {}) => {
 
                   const isForward = nr > row || nc > col
                   if (isForward || neighborFiltered) {
-                    const west = westEdge + col * dx
-                    const east = west + dx
-                    const x1 = this.map.latLngToLayerPoint([la1, west]).x - topLeft.x
-                    const x2 = this.map.latLngToLayerPoint([la1, east]).x - topLeft.x
-
-                    const rectX = Math.floor(x1)
+                    const rectX = columns[col].x
                     const rectY = Math.floor(y1)
-                    const rectW = Math.ceil(x2 - x1) + 1
+                    const rectW = columns[col].width
                     const rectH = Math.ceil(y2 - y1) + 1
 
                     context.beginPath()

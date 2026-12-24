@@ -84,7 +84,7 @@ const formatShare = value => {
             <div class="core-metric core-metric-with-icon">
               <dt>达阈值格点占比</dt>
               <dd><strong>{{ formatShare(summary.strongShare) }}</strong></dd>
-              <small v-if="Number.isFinite(summary.strongShare)" class="regional-wind-limit">≥ {{ thresholds.danger }} m/s</small>
+              <small v-if="Number.isFinite(summary.strongShare)" class="regional-wind-limit">≥ {{ thresholds.max_route_wind_speed_mps ?? thresholds.danger }} m/s</small>
               <WorkspaceIcon class="metric-icon" name="coverage" />
             </div>
           </dl>

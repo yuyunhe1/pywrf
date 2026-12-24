@@ -257,7 +257,7 @@ class LocalWeather:
             return right is None or math.hypot(vector[0] - right[0], vector[1] - right[1]) >= self.shear_limit
         magnitude = math.hypot(*vector)
         cap = self.request.peak_wind_limit_mps
-        return magnitude >= self.request.thresholds.danger or (cap is not None and (
+        return magnitude >= self.request.thresholds.max_route_wind_speed_mps or (cap is not None and (
             magnitude >= cap if self.request.peak_wind_limit_exclusive else magnitude > cap))
 
     def _hazards(self, cell, domain, other=None):

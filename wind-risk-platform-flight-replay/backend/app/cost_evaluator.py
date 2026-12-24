@@ -87,8 +87,7 @@ def normalize_risk(value: float, safe_value: float, limit_value: float) -> float
 def cost_config_from_thresholds(thresholds: Any | None = None, config: Any | None = None) -> CostConfig:
     """Build a reusable cost config from API wind thresholds plus optional overrides.
 
-    Existing API thresholds use safe/notice/warning/danger. The hard wind limit
-    intentionally defaults to danger (7.9 m/s), not warning (5.4 m/s).
+    The route wind limit is independent of the four display bands.
     """
     base = CostConfig()
     if thresholds is not None:
@@ -96,7 +95,8 @@ def cost_config_from_thresholds(thresholds: Any | None = None, config: Any | Non
             weights=base.weights,
             thresholds=CostThresholds(
                 safe_wind_speed=float(getattr(thresholds, "safe", base.thresholds.safe_wind_speed)),
-                max_wind_speed=float(getattr(thresholds, "danger", base.thresholds.max_wind_speed)),
+                max_wind_speed=float(getattr(thresholds, "max_route_wind_speed_mps",
+                                             getattr(thresholds, "danger", base.thresholds.max_wind_speed))),
                 max_rain=base.thresholds.max_rain,
                 rain_blocking=base.thresholds.rain_blocking,
                 min_agl_height=base.thresholds.min_agl_height,

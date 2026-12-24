@@ -3,6 +3,14 @@ import { formatDepartureTime } from '../utils/departureWindows'
 import { RECOMMENDATION_COLORS } from '../utils/recommendations'
 const props=defineProps({ workflow: Object, previewId: String, adopting: Boolean, busy: Boolean, selectedId:String, pendingId:String })
 const emit=defineEmits(['preview', 'adopt', 'close-preview', 'cancel','select'])
+const cardTitle = (card, index) => {
+  const label = `方案 ${index + 1}`
+  if (props.workflow.mode === 'departure_range') {
+    const time = formatDepartureTime(card.recommended_departure_at || card.first_departure_at)
+    return `${label}${index === 0 ? ' · 最推荐' : ''} · ${time} 起飞`
+  }
+  return `${label}${index === 0 ? ' · 当前最早已确认' : ''} · ${formatDepartureTime(card.first_departure_at)}`
+}
 const activateCard=(card,event)=>{
   if(props.workflow?.mode!=='departure_range') return
   if(event.type==='keydown') {
@@ -17,21 +25,20 @@ const earliestContinuous = card => card.windows.departure_windows.some(row => Da
 </script>
 <template>
   <section v-if="workflow && (workflow.mode !== 'specified_time' || workflow.recommendations?.length)" class="recommendation-results" aria-live="polite">
-    <div class="region-caption-row"><strong class="region-caption">{{ workflow.mode === 'departure_range' ? '时间段内的低风航线推荐' : workflow.mode === 'fixed_route' ? '局部绕行推荐' : '起飞方案' }}</strong>
+    <div class="region-caption-row"><strong class="region-caption">{{ workflow.mode === 'departure_range' ? '推荐起飞时间' : workflow.mode === 'fixed_route' ? '局部绕行推荐' : '起飞方案' }}</strong>
       <button v-if="busy" class="text-button" @click="$emit('cancel')">停止</button></div>
     <template v-if="workflow.mode === 'departure_range'">
       <p>{{ formatDepartureTime(workflow.departure_start_at) }} — {{ formatDepartureTime(workflow.departure_end_at) }}</p>
       <p v-if="Number.isFinite(workflow.min_verified_peak_mps)">最低已确认峰值 {{ workflow.min_verified_peak_mps.toFixed(2) }} m/s · 择短上限 {{ workflow.peak_wind_limit_mps.toFixed(2) }} m/s</p>
-      <p v-if="workflow.unsearched_departure_minutes">{{ workflow.unsearched_departure_minutes }} 个分钟起飞时刻尚未搜索</p>
     </template>
     <div v-for="(card,index) in workflow.recommendations || []" :key="card.id" class="recommendation-card" :data-recommendation-id="card.id"
       :class="{ 'selectable-card':workflow.mode === 'departure_range', 'selected-card':workflow.mode === 'departure_range' && selectedId === card.id }"
       :role="workflow.mode === 'departure_range' ? 'button' : undefined" :tabindex="workflow.mode === 'departure_range' ? 0 : undefined"
       :aria-pressed="workflow.mode === 'departure_range' ? selectedId === card.id : undefined" :aria-busy="pendingId === card.id || undefined"
-      :aria-label="workflow.mode === 'departure_range' ? `切换到方案${index+1}` : undefined"
+      :aria-label="workflow.mode === 'departure_range' ? `切换到${cardTitle(card, index)}` : undefined"
       @click="activateCard(card,$event)" @keydown="activateCard(card,$event)"
       :style="{ '--recommendation-color': RECOMMENDATION_COLORS[index] }">
-      <strong>方案 {{ index+1 }}{{ index === 0 ? workflow.mode === 'departure_range' ? ' · 默认推荐' : ' · 当前最早已确认' : '' }} · {{ formatDepartureTime(card.first_departure_at) }}</strong>
+      <strong>{{ cardTitle(card, index) }}</strong>
       <span v-if="workflow.mode === 'departure_range' && selectedId === card.id" class="selected-badge">当前显示</span>
       <span v-if="pendingId === card.id" class="switching-badge" role="status">切换中…</span>
       <p>{{ card.plan.distance_km.toFixed(2) }} km · {{ card.plan.level }}</p>

@@ -33,6 +33,81 @@ def job(g):
     return j
 
 
+@pytest.mark.parametrize("kind", ["plan", "recommendation"])
+def test_only_creating_page_polls_renew_real_node_job(gateway, monkeypatch, kind):
+    from concurrent.futures import Future
+    from app import main, route_jobs
+    from app.recommendations import RecommendationJobManager
+
+    # Run both HTTP layers with a fake clock. No WebSocket is ever opened.
+    now = [1000.]
+    monkeypatch.setattr(route_jobs, "monotonic", lambda: now[0])
+    manager = (RecommendationJobManager if kind == "recommendation" else route_jobs.RouteJobManager)()
+    monkeypatch.setattr(main, "recommendation_jobs" if kind == "recommendation" else "route_jobs", manager)
+    monkeypatch.setattr(service.app.state, "gateway", gateway, raising=False)
+    physical = route_jobs.RouteJob("node-task", deadline=9000., created=now[0], future=Future(),
+        status="running", client_instance_id="creator", client_request_sequence=3, owner_last_seen=now[0],
+        result={"points": [[1, 1], [2, 2]]}, score=(0,), revision=1)
+    manager.jobs[physical.job_id] = physical
+    path = f"/api/route/{kind}/jobs"
+    proxy_job = service.Job(path, {"client_instance_id":"creator","client_request_sequence":3}, "server", {})
+    proxy_job.real = physical.job_id
+    gateway.jobs[proxy_job.id] = proxy_job
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://node") as backend, \
+                   httpx.AsyncClient(transport=httpx.ASGITransport(app=service.app), base_url="http://gateway") as page:
+            async def forward(node, method, path, **kwargs):
+                assert node == "server"
+                return await backend.request(method, path, **kwargs)
+            gateway.call = forward
+            async def poll(at, owner=None):
+                now[0] = at
+                response = await page.get(path+"/"+proxy_job.id, params={"since_revision":1},
+                    headers={"X-Planning-Owner":owner} if owner else {})
+                assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+                return response.json()
+            for at in [1045, 1090, 1135]:
+                state = await poll(at, "creator:3")
+                assert state["status"] == "running" and state["feasible"] and state.get("result") is None
+                assert physical.owner_last_seen == at and physical.owner_generation == 0
+            for at, reader in [(1150, None), (1160, "other-page:3"), (1170, "creator:2")]:
+                assert (await poll(at, reader))["status"] == "running"
+                assert physical.owner_last_seen == 1135
+            # After the creator leaves, neither observers nor a late owner request revives it.
+            assert (await poll(1195, "creator:3"))["status"] == "cancelled"
+            assert physical.cancel.is_set()
+    try:
+        asyncio.run(run())
+    finally:
+        manager.shutdown()
+
+
+def test_future_search_confirmation_uses_the_job_node_and_creating_page(gateway, monkeypatch):
+    j = job(gateway)
+    gateway.sequences['page'] = (1, service.monotonic())
+    gateway.healthy = True
+    gateway.active = 'local'  # New tasks now start locally; this task remains on the server.
+    gateway.call = AsyncMock(return_value=httpx.Response(202, json={'job_id':'remote-job', 'status':'queued'}))
+    monkeypatch.setattr(service.app.state, 'gateway', gateway, raising=False)
+    path = j.path+'/'+j.id+'/future-decision'
+    body = {'confirmation_id':'a'*32, 'continue_search':True}
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service.app), base_url='http://gateway') as page:
+            assert (await page.post(path, json=body)).status_code == 403
+            headers = {service.POLL_OWNER_HEADER:'page:1'}
+            response = await page.post(path, json=body, headers=headers)
+            assert response.status_code == 202 and response.json()['job_id'] == j.id
+            gateway.call.assert_awaited_once_with('server', 'POST', j.path+'/remote-job/future-decision',
+                                                  json=body, headers=headers, timeout=6)
+            gateway.sequences['page'] = (2, service.monotonic())
+            assert (await page.post(path, json=body, headers=headers)).status_code == 409
+            assert gateway.call.await_count == 1
+
+    asyncio.run(run())
+
+
 def test_probe_grace_requires_continuous_outage_and_ready_standby(gateway):
     g=gateway
     g.active="server"

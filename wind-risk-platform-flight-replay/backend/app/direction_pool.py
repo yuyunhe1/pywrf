@@ -95,6 +95,7 @@ def _direction_main(connection, cancel, role):
             planner.calibration_scores = {}
             planner.next_arrival = planner.eta_hint
             next_enable = time.monotonic() + .5
+            first_goal_sent = False
             with planning_scope(message["deadline"], cancel):
                 if role == "forward":
                     planner._offer_f(Forward(planner.graph.start, planner.start, planner.departure, 0., 0.))
@@ -131,6 +132,13 @@ def _direction_main(connection, cancel, role):
                             if role == "forward" or planner.next_arrival > planner.finish:
                                 alive = False
                                 break
+                        if not first_goal_sent and any(item["search_phase"] in
+                                ("distance_corridor", "timed_corridor", "forward_goal", "reverse_start")
+                                for item in planner.candidates):
+                            # Send the first reached goal to the independent validator now.
+                            # Later candidates still use the usual bounded IPC batches.
+                            first_goal_sent = True
+                            break
                     weather_stats = weather.diagnostics()
                     io_after = dataset.io_stats.snapshot()
                     weather_stats['source_io_delta'] = {key: value - io_before.get(key, 0)

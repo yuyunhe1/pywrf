@@ -14,6 +14,15 @@ class Thresholds(BaseModel):
     notice: float = 3.3
     warning: float = 5.4
     danger: float = 7.9
+    max_route_wind_speed_mps: float = Field(default=7.9, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_route_limit(cls, values):
+        # Older clients sent the fourth wind band as their hard limit.
+        if isinstance(values, dict) and "max_route_wind_speed_mps" not in values and "danger" in values:
+            return {**values, "max_route_wind_speed_mps": values["danger"]}
+        return values
 
     @field_validator("notice", "warning", "danger")
     @classmethod
@@ -133,6 +142,7 @@ class RoutePlanRequest(RouteAnalyzeRequest):
     max_route_distance_km: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     stop_on_first_feasible: bool = False
     optimize_during_display: bool = False
+    include_candidate_previews: bool = False
     display_segment_seconds: float = Field(default=2.0, gt=0, le=10, allow_inf_nan=False)
     prefer_simple_route: bool = False
     route_quality_extra_seconds: float = Field(default=10., gt=0, le=10, allow_inf_nan=False)
@@ -178,6 +188,9 @@ class RoutePlanRequest(RouteAnalyzeRequest):
 class RecommendationJobRequest(RoutePlanRequest):
     mode: str = Field(default='specified_time', pattern='^(specified_time|fixed_route|departure_range)$')
     time_aware: bool = True
+    require_future_confirmation: bool = False
+    # Opt in to a fixed comparison after the first fully checked solution.
+    compare_before_drawing: bool = False
     segment_index: int | None = Field(default=None, ge=0)
     max_detour_ratio: float = Field(default=.5, ge=0, allow_inf_nan=False)
     baseline_version: str | None = Field(default=None, max_length=128)
@@ -201,6 +214,10 @@ class RecommendationJobRequest(RoutePlanRequest):
     def validate_recommendation(self):
         if self.planner_type == 'wrf_v3':
             raise ValueError('推荐工作流支持 A*、LPA*、WA-LPA*')
+        if self.require_future_confirmation and (
+            self.mode != 'specified_time' or not self.client_instance_id or self.client_request_sequence is None
+        ):
+            raise ValueError('未来搜索确认仅用于有页面标识的指定时间规划')
         if self.mode == 'fixed_route':
             if self.segment_index is None or self.segment_index >= len(self.points)-1:
                 raise ValueError('请选择一对相邻航点')
@@ -215,6 +232,11 @@ class RecommendationJobRequest(RoutePlanRequest):
             if self.departure_end_at < self.departure_start_at:
                 raise ValueError('起飞时间段结束时间不能早于开始时间')
         return self
+
+
+class FutureSearchDecision(BaseModel):
+    confirmation_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    continue_search: bool = Field(strict=True)
 
 
 class RouteDecisionRequest(BaseModel):

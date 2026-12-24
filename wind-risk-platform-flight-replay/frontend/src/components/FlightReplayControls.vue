@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { formatReplayTime } from '../utils/flightReplay'
+import { FLIGHT_REPLAY_RATES, formatReplayTime } from '../utils/flightReplay'
 const props = defineProps({ replay: Object })
 defineEmits(['play', 'pause', 'seek', 'rate-change', 'mode-change', 'retry'])
 const flightTime = computed(() => {
@@ -32,7 +32,7 @@ const flightTime = computed(() => {
           <button class="replay-play" :disabled="replay.mapLoading && !replay.playing" :aria-label="replay.playing ? '暂停回放' : '播放航程'" @click="$emit(replay.playing ? 'pause' : 'play')">{{ replay.playing ? '暂停' : '播放' }}</button>
           <input aria-label="飞行回放进度" type="range" min="0" :max="replay.result.flight_duration_seconds" step="0.001" :value="replay.seconds" @input="$emit('seek', Number($event.target.value))">
           <select aria-label="回放倍速" :value="replay.rate" @change="$emit('rate-change', Number($event.target.value))">
-            <option v-for="rate in [10, 30, 60, 120, 600]" :key="rate" :value="rate">{{ rate }}×</option>
+            <option v-for="rate in FLIGHT_REPLAY_RATES" :key="rate" :value="rate">{{ rate }}×</option>
           </select>
         </div>
         <details class="replay-details"><summary>回放详情</summary>

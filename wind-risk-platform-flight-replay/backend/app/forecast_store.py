@@ -7,6 +7,7 @@ Products are content addressed and never overwritten or automatically removed.
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -275,19 +276,22 @@ class Product:
                        terrain=LazyArray(self, "terrain", shape))
 
 
-def wrf_product(record, level, stats):
-    from . import wrf_cache_provider as wrf
+@lru_cache(maxsize=768)
+def _wrf_header(path, require_native):
+    """Only immutable, digest-named snapshots share metadata across levels.
+
+    The native/legacy validation policy is part of the key. Do not cache
+    decoded arrays or migrate mutable product/error state between requests.
+    """
     from .wrf_native_schema import npz_metadata
-    path, digest = snapshot_file(wrf.cache_dir() / record["path"], stats)
     with np.load(path, allow_pickle=False) as data:
         levels = np.asarray(data["levels_m"])
-        normalized = wrf.AVERAGE_LAYER if level.lower() == wrf.AVERAGE_LAYER.lower() else wrf._level_index(levels, level)[0]
         metadata=npz_metadata(data)
         grid = WindGrid(np.asarray(data["lons"], dtype=float), np.asarray(data["lats"], dtype=float), None, None,
-                        str(data["cycle_utc"].item()), metadata.pop('forecast_hour'), normalized,
+                        str(data["cycle_utc"].item()), metadata.pop('forecast_hour'), '',
                         str(data["valid_time_utc"].item()), source="WRF immutable cache",**metadata)
-        if record.get('sha256') and record['sha256'] != digest:
-            raise ValueError('WRF 缓存哈希与已发布索引不一致')
+        for axis in (grid.lons, grid.lats, levels):
+            axis.flags.writeable = False
         # Accessing files lists no full compressed U/V is decoded here.
         if not {"u", "v"}.issubset(data.files):
             raise ValueError("WRF 缺少 U/V 风变量")
@@ -298,6 +302,18 @@ def wrf_product(record, level, stats):
                 version = np.lib.format.read_magic(stream)
                 shape, _, _ = np.lib.format._read_array_header(stream, version)
                 source_cells += int(np.prod(shape))
+    return levels, grid, source_cells
+
+
+def wrf_product(record, level, stats):
+    from . import wrf_cache_provider as wrf
+    from .wrf_native_schema import native_required
+    path, digest = snapshot_file(wrf.cache_dir() / record["path"], stats)
+    if record.get('sha256') and record['sha256'] != digest:
+        raise ValueError('WRF 缓存哈希与已发布索引不一致')
+    levels, template, source_cells = _wrf_header(path, native_required())
+    normalized = wrf.AVERAGE_LAYER if level.lower() == wrf.AVERAGE_LAYER.lower() else wrf._level_index(levels, level)[0]
+    grid = replace(template, level=normalized)
     product = Product(digest, level, "wrf", lambda: wrf._get_grid_cached.__wrapped__(str(path), level, None, (0, 0)), stats, grid, source_cells)
     product.descriptor = dict(source="wrf", path=str(path), digest=digest, source_cells=source_cells)
     return product.grid(), digest

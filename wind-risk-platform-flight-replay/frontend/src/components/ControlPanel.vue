@@ -79,6 +79,26 @@ const vFocus = {
 
 const emit = defineEmits(['reload', 'clear-route', 'pick-start', 'pick-end', 'plan-route', 'cancel-plan', 'save-route', 'load-routes', 'delete-route', 'focus-area', 'import-route-file', 'draw-custom-route', 'recommend-range', 'export-route', 'notice', 'recommend-detour', 'detour-segment', 'detour-limit', 'cancel-recommendation'])
 const settingsOpen = defineModel('settingsOpen', { type: Boolean, default: false })
+// Editable planning templates, not ratings inferred from the aircraft's size.
+const aircraftPresets = [
+  { label: '小型', wind: 5.4, shear: 3.0 },
+  { label: '中型', wind: 7.9, shear: 5.4 },
+  { label: '大型', wind: 10.0, shear: 6.0 },
+]
+const currentPreset = computed(() => aircraftPresets.find(preset =>
+  props.thresholds.max_route_wind_speed_mps === preset.wind && props.thresholds.maxHorizontalWindShear === preset.shear))
+function applyPreset({ wind, shear }) {
+  Object.assign(props.thresholds, { max_route_wind_speed_mps: wind, maxHorizontalWindShear: shear })
+}
+function setWindLimit({ target }, key) {
+  const limit = target.valueAsNumber
+  if (!Number.isFinite(limit) || limit <= 0) {
+    target.value = props.thresholds[key]
+    emit('notice', '风速和水平风切变上限必须是大于 0 的数值。')
+    return
+  }
+  props.thresholds[key] = limit
+}
 const editingDeparture = ref(false)
 function chooseDepartureMode(mode) {
   if (mode === 'now') props.planner.departureMode = 'now'
@@ -604,33 +624,42 @@ defineExpose({ refreshJsonDialog })
       </div>
 
       <el-dialog v-model="settingsOpen" append-to-body class="glass-dialog settings-dialog"
-        title="参数配置" width="min(470px, calc(100vw - 24px))">
+        title="参数配置" width="min(530px, calc(100vw - 24px))">
       <div class="workspace settings-content">
       <section class="flight-settings-section">
-        <h2><WorkspaceIcon class="section-title-icon" name="settings" />飞行参数</h2>
-        <label v-if="nativeLevel || planner.algorithm === 'wrf_v3'">固定空速 (m/s)<input value="10" type="number" disabled /></label>
-        <label v-else>平均对地速度 (m/s)<input v-model.number="flightSettings.averageGroundSpeedMps" type="number" min="0" step="any" /></label>
+        <h2><WorkspaceIcon class="section-title-icon" name="decision" />通航安全限制</h2>
+        <div class="preset-heading"><strong>机型预设</strong><span aria-live="polite">{{ currentPreset ? currentPreset.label + ' · 已应用' : '自定义' }}</span></div>
+        <div class="aircraft-presets" role="group" aria-label="机型预设，数值依次为风速和水平风切变上限">
+          <button v-for="preset in aircraftPresets" type="button" :key="preset.label" :aria-pressed="currentPreset === preset"
+            :aria-label="`${preset.label}，最高风速 ${preset.wind}，最大水平风切变 ${preset.shear} 米每秒`" @click="applyPreset(preset)">
+            <strong>{{ preset.label }}</strong>
+            <span>{{ preset.wind.toFixed(1) }} / {{ preset.shear.toFixed(1) }}</span>
+          </button>
+        </div>
+        <div class="settings-pair">
+          <label>航程最高风速限制 (m/s)<input type="number" min="0" step="any"
+            :value="thresholds.max_route_wind_speed_mps" @change="setWindLimit($event, 'max_route_wind_speed_mps')"
+            @keydown.enter.prevent="$event.target.blur()" title="起点、沿途及终点的风速达到此值时禁止通航" /></label>
+          <label>最大水平风切变 (m/s)<input type="number" min="0" step="any"
+            :value="thresholds.maxHorizontalWindShear" @change="setWindLimit($event, 'maxHorizontalWindShear')"
+            @keydown.enter.prevent="$event.target.blur()" /></label>
+        </div>
+        <p class="preset-note">预设仅供规划参考，请按机型手册和任务要求调整。</p>
       </section>
 
       <section class="advanced-settings">
-        <h2><WorkspaceIcon class="section-title-icon" name="decision" />规划与风险参数</h2>
+        <h2><WorkspaceIcon class="section-title-icon" name="settings" />飞行与规划</h2>
         <div>
-          <div :inert="drawingActive">
-            <label>规划算法<el-select v-model="planner.algorithm" class="glass-select" popper-class="glass-select-popper">
-              <el-option v-for="item in plannerTypes" :key="item.value" :label="item.label" :value="item.value" />
-            </el-select></label>
-            <label>机型<el-select v-model="planner.aircraftModel" class="glass-select" popper-class="glass-select-popper">
+          <div class="settings-pair">
+            <label :inert="drawingActive">飞行器类型<el-select v-model="planner.aircraftModel" class="glass-select" popper-class="glass-select-popper">
               <el-option v-for="item in aircraftModels" :key="item.value" :label="item.label" :value="item.value" />
             </el-select></label>
+            <label v-if="nativeLevel || planner.algorithm === 'wrf_v3'">固定空速 (m/s)<input value="10" type="number" disabled /></label>
+            <label v-else>平均对地速度 (m/s)<input v-model.number="flightSettings.averageGroundSpeedMps" type="number" min="0" step="any" /></label>
           </div>
-          <h3>风险阈值</h3>
-          <div class="threshold-grid">
-            <label>一级风<input v-model.number="thresholds.safe" type="number" min="0" step="0.5" /></label>
-            <label>二级风<input v-model.number="thresholds.notice" type="number" min="0" step="0.5" /></label>
-            <label>三级风<input v-model.number="thresholds.warning" type="number" min="0" step="0.5" /></label>
-            <label>四级风<input v-model.number="thresholds.danger" type="number" min="0" step="0.5" /></label>
-            <label class="threshold-wide">最大水平风切变 (m/s)<input v-model.number="thresholds.maxHorizontalWindShear" type="number" min="0.1" step="0.1" /></label>
-          </div>
+          <label :inert="drawingActive">规划算法<el-select v-model="planner.algorithm" class="glass-select" popper-class="glass-select-popper">
+            <el-option v-for="item in plannerTypes" :key="item.value" :label="item.label" :value="item.value" />
+          </el-select></label>
           <div v-if="planner.algorithm === 'wrf_v3'" class="v3-settings">
             <label>固定海拔高度 MSL（米）<input v-model.number="planner.altitudeMslM" type="number" min="1" max="20000" step="10" /></label>
             <label><input v-model="planner.constrainHeadings" type="checkbox" />约束起终点航向</label>
@@ -648,10 +677,13 @@ defineExpose({ refreshJsonDialog })
     <Teleport defer :to="`#control-actions-${activeTab}`">
       <footer v-if="!drawingActive && (activeTab === 'specified' || planner.planning)" class="planning-actions">
         <div v-if="planningStatus?.label" class="planning-progress" role="status">
-          <strong>{{ planningStatus.label }}</strong><span v-if="Number.isFinite(planningStatus.elapsed)">已用时 {{ Math.floor(planningStatus.elapsed) }} 秒</span>
+          <strong>{{ planningStatus.label }}</strong>
+          <span v-if="Number.isFinite(planningStatus.elapsed) && (!planningStatus.searchBudget || planningStatus.searchBudget.queued)">
+            {{ planningStatus.searchBudget?.queued ? '已排队' : '已用时' }} {{ Math.floor(planningStatus.elapsed) }} 秒
+          </span>
         </div>
         <p v-if="Number.isFinite(planningStatus?.queue_wait_seconds)" class="planning-message">排队 {{ planningStatus.queue_wait_seconds.toFixed(1) }}s · 快照准备 {{ (planningStatus.preparation_seconds || 0).toFixed(1) }}s</p>
-        <p v-if="planner.planningMessage && !planner.planning" class="planning-message">{{ planner.planningMessage }}</p>
+        <p v-if="planner.planningMessage && !planner.planning && planner.planningMessage !== planningStatus?.label" class="planning-message">{{ planner.planningMessage }}</p>
         <button v-if="planner.planning" class="secondary" @click="$emit('cancel-plan')">{{ planner.points.length ? '停止优化，保留当前航线' : '取消规划' }}</button>
         <div v-if="activeTab === 'specified'" class="grid-2">
           <button class="ghost" :disabled="!planner.points.length || savingRoute || savedCurrent || previewingRecommendation" @click="$emit('save-route')">{{ previewingRecommendation ? '采用后可保存' : savingRoute ? '保存中…' : savedCurrent ? '已保存' : '保存航线' }}</button>

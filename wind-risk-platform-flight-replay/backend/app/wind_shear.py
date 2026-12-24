@@ -481,6 +481,21 @@ def node_vertical_shear(node: Any, environment: WindShearEnvironment | None) -> 
     return vertical_shear_at(environment.vertical, row, col)
 
 
+def profile_with_route_extent(measurements, total_km):
+    """Carry the chainage domain separately from any actual shear crossing.
+
+    Older chart clients read their axis maximum from profile end distances.
+    A non-measurement at the endpoint extends that axis without moving the
+    last crossing, suggesting zero shear, or contributing to event counts.
+    """
+    if not measurements or max(item["end_distance_km"] for item in measurements) >= total_km:
+        return measurements
+    return [*measurements, {"kind": "route_extent", "start_distance_km": total_km,
+                            "end_distance_km": total_km, "center_distance_km": total_km,
+                            "segment_distance_km": 0.0, "horizontal_wind_shear": None,
+                            "delta_wind_vector_ms": None, "hard_constraint_triggered": False}]
+
+
 def analyze_route_wind_shear(
     points: list[Any],
     wind_field: Any,
@@ -594,7 +609,7 @@ def analyze_route_wind_shear(
                 "end_lat",
             )
         },
-        "horizontal_wind_shear_profile": horizontal_profile,
+        "horizontal_wind_shear_profile": profile_with_route_extent(horizontal_profile, round(cumulative_distance_km, 3)),
         "final_route_available": True,
         "vertical_shear_warning_count": 0,
         "horizontal_shear_warning_count": sum(item[2]["shear_level"] == SHEAR_NO_FLY for item in horizontal_results)

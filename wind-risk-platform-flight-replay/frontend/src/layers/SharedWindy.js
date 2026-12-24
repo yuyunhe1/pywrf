@@ -1,5 +1,6 @@
 import L from 'leaflet'
 import { windGridBounds } from '../utils/windGrid.js'
+import { windProjectionAxes, projectWindVector } from '../utils/windProjection.js'
 import { clipWindCanvas, intersectCanvasRects, projectWindBounds } from '../utils/windCanvasBounds.js'
 
 // Adapted from leaflet-velocity 2.1.4 src/js/windy.js. See SharedWindy.LICENSE.md.
@@ -387,24 +388,24 @@ var Windy = function(params) {
 
     var columns = [];
     var x = bounds.x;
+    const axes = params.map.options?.crs === L.CRS.EPSG3857
+      ? windProjectionAxes(bounds, step, invert, project) : null;
 
     function interpolateColumn(x) {
       var column = [];
+      const col = axes?.xs[x];
       for (var y = bounds.y; y <= bounds.yMax; y += step) {
         if (hole && x >= hole[0] && x < hole[2] && y >= hole[1] && y < hole[3]) continue;
-        var coord = invert(x, y);
-        if (coord) {
-          var λ = coord[0],
-            φ = coord[1];
-          if (isFinite(λ)) {
-            var wind = grid.interpolate(λ, φ);
-            if (wind) {
-              wind = distort(projection, λ, φ, x, y, velocityScale, wind);
-              statistics.fieldVectors++;
-              for (let offset = 0; offset < step; offset++) column[y + offset] = wind;
-            }
-          }
-        }
+        const row = axes?.ys[y];
+        const coord = axes ? null : invert(x, y);
+        const λ = axes ? col.lon : coord[0], φ = axes ? row.lat : coord[1];
+        if (!Number.isFinite(λ)) continue;
+        const wind = grid.interpolate(λ, φ);
+        if (!wind) continue;
+        if (axes) projectWindVector(col, row, velocityScale, wind);
+        else distort(projection, λ, φ, x, y, velocityScale, wind);
+        statistics.fieldVectors++;
+        for (let offset = 0; offset < step; offset++) column[y + offset] = wind;
       }
       for (let offset = 0; offset < step; offset++) columns[x + offset] = column;
     }
@@ -415,7 +416,7 @@ var Windy = function(params) {
       while (x <= bounds.xMax) {
         interpolateColumn(x);
         x += step;
-        if (Date.now() - start > 12) {
+        if (Date.now() - start > 6) {
           interpolationTimer = setTimeout(batchInterpolate, 0);
           return;
         }
@@ -541,7 +542,9 @@ var Windy = function(params) {
       if (firstDraw) { firstDraw = false; params.onFrameReady?.(); }
     }
 
-    var then = Date.now();
+    // The planning clock waits for the first actual draw, not a full idle
+    // interval of the ongoing particle animation.
+    var then = Date.now() - FRAME_TIME - 1;
     (function frame() {
       animationLoop = requestAnimationFrame(frame);
       var now = Date.now();

@@ -1,9 +1,115 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pollRecommendationJob } from './recommendations.js'
+import { AWAITING_FUTURE_CONFIRMATION, createFutureSearchConsent, createRangeComparison, pollRecommendationJob, pollDepartureRange } from './recommendations.js'
+import { createPagePlanningGate } from './pagePlanning.js'
 import { createCustomRouteDrawingController } from './customRouteDrawing.js'
 
 const route = { points: [[1,2],[3,4]], analysis: { navigation_allowed: true } }
+
+test('range results wait out one server comparison, never ten seconds per improvement', async () => {
+  let clock=0
+  const comparison=createRangeComparison({ now:()=>clock, wait:async ms=>{clock+=ms} })
+  assert.equal(comparison.observe({feasible:false}),undefined)
+  clock=1200
+  assert.equal(comparison.observe({feasible:true,comparison_remaining_seconds:9}),10200)
+  clock=5000
+  assert.equal(comparison.observe({feasible:true,comparison_remaining_seconds:8}),10200)
+  await comparison.settle()
+  assert.equal(clock,10200)
+  clock=16000
+  await comparison.settle()
+  assert.equal(clock,16000)
+  const stopped=createRangeComparison()
+  stopped.observe({feasible:true,comparison_remaining_seconds:10})
+  await assert.rejects(stopped.settle(AbortSignal.abort()),{name:'AbortError'})
+})
+
+test('range polls stay light, accept a final profile after suppressed intermediate revisions',async()=>{
+  let clock=0
+  const calls=[],revisions=[]
+  const result=await pollRecommendationJob({
+    create:async()=>({job_id:'range',status:'running',revision:1,result:route,comparison_remaining_seconds:10}),
+    get:async()=>{
+      calls.push(clock)
+      return clock<10100 ? {status:'running',revision:2,comparison_remaining_seconds:Math.max(0,10-clock/1000)}
+        : {status:'completed',revision:3,result:{...route,selection_revision:8}}
+    },
+    now:()=>clock, wait:async ms=>{clock+=ms}, initialDisplayDelayMs:0,
+    onCandidate:(_,state)=>revisions.push(state.revision),
+  })
+  assert.deepEqual(revisions,[1,3])
+  assert.equal(result.result.selection_revision,8)
+  assert.ok(calls.length<=7 && clock<10400)
+})
+const offer = (id, kind = 'first_solution_deadline') => ({ job_id: `job-${id}`, status: AWAITING_FUTURE_CONFIRMATION,
+  workflow: { stage: AWAITING_FUTURE_CONFIRMATION, confirmation_id: id, requested_reason: kind,
+    requested_departure_at: '2026-12-14T05:50:00Z', requested_reason_message: '搜索时限内未找到可行航线。' } })
+
+test('an awaiting job keeps its owner polling and never submits a decision automatically', async () => {
+  const status = offer('awaiting')
+  let current, submissions = 0, released = false, polls = 0
+  const choices = createFutureSearchConsent({ onChange: value => { current = value },
+    submit: async (_id, confirmationId, choice) => {
+      submissions++; assert.equal(confirmationId, 'awaiting'); assert.equal(choice, false)
+    }, errorMessage: reason => reason.message })
+  const result = await pollRecommendationJob({
+    create: async () => ({ ...status, revision: 0, workflow_revision: 1 }),
+    onCreated: () => () => { released = true }, onStatus: state => choices.update(state),
+    onCandidate: () => assert.fail('a prompt is not a route'),
+    wait: async () => {
+      assert.equal(released, false)
+      if (!polls) { assert.equal(submissions, 0); assert.equal(current.confirmationId, 'awaiting') }
+      else await choices.decide(false)
+    },
+    get: async () => ++polls === 1 ? { ...status, workflow: null, workflow_revision: 1 }
+      : { status: 'completed', revision: 0, workflow_revision: 2, workflow: { stage: 'future_declined' } },
+    cancel: async () => assert.fail('decline is a completed decision'),
+  })
+  assert.equal(submissions, 1)
+  assert.equal(current, null)
+  assert.equal(result.workflow.stage, 'future_declined')
+  assert.ok(released)
+})
+
+test('a failed confirmation can be retried, and duplicate clicks or stale responses cannot change another offer', async () => {
+  const requests = []
+  let current
+  const choices = createFutureSearchConsent({ onChange: value => { current = value }, errorMessage: reason => reason.message,
+    submit: (id, token, choice, signal) => new Promise((resolve, reject) => requests.push({ id, token, choice, signal, resolve, reject })) })
+  const first = new AbortController()
+  choices.update(offer('first'), first.signal)
+  const offline = choices.decide(true)
+  await choices.decide(false)
+  assert.equal(requests.length, 1)
+  requests[0].reject(new Error('连接暂不可用'))
+  await offline
+  assert.equal(current.choice, null)
+  assert.equal(current.error, '连接暂不可用')
+
+  const retry = choices.decide(true)
+  first.abort()
+  choices.reset()
+  choices.update(offer('second'))
+  requests[1].resolve()
+  await retry
+  assert.equal(current.confirmationId, 'second')
+  const accepted = choices.decide(true)
+  requests[2].resolve()
+  await accepted
+  choices.update(offer('second'))
+  assert.equal(current, null)
+  assert.equal(requests.length, 3)
+})
+
+test('declining during a connection failure closes the prompt and cancels the page task', async () => {
+  let current, cancelled = 0
+  const choices = createFutureSearchConsent({ onChange: value => { current = value },
+    submit: async () => { throw new Error('offline') }, onDeclineFailure: () => { cancelled++ } })
+  choices.update(offer('offline'))
+  await choices.decide(false)
+  assert.equal(current, null)
+  assert.equal(cancelled, 1)
+})
 
 test('a forecast change invalidates a retained route before terminal publication',async()=>{
   let candidates=0,publications=0
@@ -68,4 +174,36 @@ test('a failed drawing evaluation keeps its draft editable and retryable', async
   assert.equal(state.saving,false)
   assert.equal(state.error,'network')
   assert.equal(state.points.length,2)
+})
+
+test('a suspended range tab obtains a fresh sequence once and publishes only the resumed result',async()=>{
+  const released=[], submitted=[], selected=[]
+  let sequence=0
+  const gate=createPagePlanningGate({ owner:{clientId:'page',nextSequence:()=>++sequence},
+    cancelPage:async (_,seq)=>{released.push(seq); return {compute_finished:true}} })
+  const output=await gate.run(owner=>{
+    const payload={departure_end_at:'2026-12-25T03:00:00Z',cycle:'same',required_waypoints:route.points,
+      client_instance_id:owner.client_instance_id,client_request_sequence:owner.client_request_sequence}
+    return pollDepartureRange(payload,owner,body=>pollRecommendationJob({signal:owner.signal,
+      create:async()=>{submitted.push(body);return {job_id:`job-${body.client_request_sequence}`,status:'running',revision:0}},
+      wait:async()=>{},cancel:async()=>assert.fail('expired job was already stopped'),
+      get:async id=>id==='job-1'?{status:'cancelled',cancel_reason:'owner_timeout',revision:4}
+        :{status:'completed',revision:1,result:route},onCandidate:r=>selected.push(r),
+    }),null,()=>Date.parse('2026-12-24T09:38:47Z'))
+  })
+  assert.deepEqual(submitted[1],{...submitted[0],client_request_sequence:2})
+  assert.deepEqual(released,[1,2]);assert.deepEqual(selected,[route]);assert.equal(output.result,route)
+})
+
+test('owner recovery cannot revive a user cancellation, expired interval or superseded route', async()=>{
+  for (const mode of ['cancel','expired','aborted','twice']) {
+    const controller=new AbortController()
+    let count=0
+    const owner={signal:controller.signal,renewSequence:async()=>{if(mode==='aborted')controller.abort();return 2}}
+    const payload={departure_end_at:mode==='expired'?'2026-12-24T07:00:00Z':'2026-12-25T03:00:00Z'}
+    await assert.rejects(pollDepartureRange(payload,owner,()=>pollRecommendationJob({
+      create:async()=>({job_id:`job-${++count}`,status:'cancelled',cancel_reason:mode==='cancel'?undefined:'owner_timeout'}),
+    }),null,()=>Date.parse('2026-12-24T09:38:47Z')),mode==='expired'?/已过/:mode==='twice'?/连接中断/:{name:'AbortError'})
+    assert.equal(count,mode==='twice'?2:1)
+  }
 })

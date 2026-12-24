@@ -31,13 +31,11 @@ const setup=(options={})=>{
   return{selector,applications,requests,errors,defaults,states,state:()=>states.at(-1)}
 }
 
-test('comparison updates leave the map empty until the default is selected, then scheme switches publish full routes',async()=>{
+test('a running comparison publishes scheme 1 without a click, then a manual selection stays displayed',async()=>{
   const app=setup()
   app.selector.update(workflow([card(1),card(2),card(3)],2))
-  assert.equal(app.state().selectedId,null)
-  assert.equal(app.requests.length,0)
-  assert.equal(app.applications.length,0)
-  assert.equal(await app.selector.selectDefault(),true)
+  await flush()
+  assert.equal(app.requests.length,1)
   assert.equal(app.state().selectedId,'1')
   assert.equal(app.selector.pinned,false)
   assert.deepEqual(app.applications.map(result=>result.points),[card(1).plan.points])
@@ -80,7 +78,7 @@ test('rapid 2 then 3 selection aborts and discards the late scheme-2 response',a
 test('switching back reuses the same-version profile cache, and repeated current clicks do not reload',async()=>{
   const app=setup()
   for(const id of ['2','3','2','2']) await app.selector.select(id)
-  assert.deepEqual(app.requests.map(r=>r.card.id),['2','3'])
+  assert.deepEqual(app.requests.map(r=>r.card.id),['1','2','3'])
   assert.equal(app.applications.length,3)
 })
 
@@ -89,17 +87,17 @@ test('same-geometry window updates do not fetch a profile or change its replay i
   const app=setup({onPause:()=>paused++});await app.selector.select('2')
   const second=card(2);second.windows={...second.windows,departure_windows:[{start:at(20),end:at(30)}]}
   app.selector.update(workflow([card(1),second,card(3)],2))
-  assert.equal(app.requests.length,1)
+  assert.deepEqual(app.requests.map(r=>r.card.id),['1','2'])
   assert.equal(app.applications.length,2)
   assert.equal(app.applications[0].range_profile_key,app.applications[1].range_profile_key)
   assert.deepEqual(app.applications[1].departure_windows,second.windows)
-  assert.equal(paused,1)
+  assert.equal(paused,2)
 })
 
 test('an updated departure for the selected geometry is re-evaluated instead of using the previous time cache',async()=>{
   const app=setup();await app.selector.select('2')
   app.selector.update(workflow([card(1),card(2,25),card(3)],2));await flush()
-  assert.equal(app.requests.length,2)
+  assert.deepEqual(app.requests.map(r=>r.card.id),['1','2','2'])
   assert.equal(app.applications.at(-1).departure_at,at(25))
   assert.notEqual(app.applications[0].range_profile_key,app.applications[1].range_profile_key)
 })
@@ -141,7 +139,8 @@ test('default-profile load failure terminates without a retry loop',async()=>{
   const app=setup({requestProfile:async c=>{count++;if(c.id==='1') throw Error('network');return profile(c)},onDefault:()=>false})
   await app.selector.select('2')
   app.selector.update(workflow([card(1)],2));await flush()
-  assert.equal(count,2);assert.equal(app.state().pendingId,null);assert.equal(app.selector.pinned,false)
+  app.selector.update(workflow([card(1)],2));await flush()
+  assert.equal(count,3);assert.equal(app.state().pendingId,null);assert.equal(app.selector.pinned,false)
 })
 
 test('page departure cancels pending switches, and leaving then selecting a new job reloads profiles',async()=>{
@@ -150,12 +149,34 @@ test('page departure cancels pending switches, and leaving then selecting a new 
   assert.equal(app.state().selectedId,'2');assert.equal(app.selector.pinned,true)
   app.selector.reset();app.selector.update(workflow())
   await app.selector.select('2')
-  assert.equal(app.requests.length,2)
+  assert.deepEqual(app.requests.map(r=>r.card.id),['1','2','1','2'])
   app.selector.dispose()
   assert.equal(await app.selector.select('3'),false)
 })
 
 const walk=node=>[node,...(node.children||[]).flatMap(walk)]
+
+test('each new ranking atomically replaces the last verified default; progress and terminal echoes do not redraw',async()=>{
+  const pending=new Map(), loads=[]
+  const app=setup({requestProfile:c=>{
+    loads.push(c.id);const p=deferred();pending.set(c.id,p);return p.promise
+  }})
+  pending.get('1').resolve(profile(card(1)));await flush()
+  app.selector.update(workflow([card(2),card(1)],2))
+  assert.deepEqual(app.applications.map(r=>r.selected_recommendation_id),['1'])
+  assert.equal(app.defaults.length,0)
+  app.selector.update(workflow([card(3),card(2),card(1)],3))
+  pending.get('3').resolve(profile(card(3)));await flush()
+  pending.get('2').resolve(profile(card(2)));await flush()
+  app.selector.update({...workflow([card(3),card(2),card(1)],3),stage:'completed'})
+  app.selector.update(workflow([card(2),card(1)],2))
+  assert.deepEqual(loads,['1','2','3'])
+  assert.deepEqual(app.applications.map(r=>r.points),[card(1).plan.points,card(3).plan.points])
+  assert.equal(app.defaults.length,0)
+  app.selector.update({...workflow([],4),recommended_departure_expired:true})
+  assert.equal(app.state().selectedId,null)
+  assert.equal(app.defaults.length,1)
+})
 test('range cards expose mouse and keyboard switching and selected/pending feedback',()=>{
   const source=readFileSync(new URL('../components/RecommendationPanel.vue',import.meta.url),'utf8')
   const nodes=walk(baseParse(parse(source).descriptor.template.content))
@@ -163,6 +184,6 @@ test('range cards expose mouse and keyboard switching and selected/pending feedb
   assert.ok(panel)
   for(const name of ['click','keydown']) assert.ok(panel.props.some(p=>p.type===7&&p.name==='on'&&p.arg?.content===name))
   for(const name of ['role','tabindex','aria-pressed','aria-busy']) assert.ok(panel.props.some(p=>p.type===7&&p.arg?.content===name))
-  assert.match(source,/当前显示/);assert.match(source,/切换中/);assert.match(source,/默认推荐/)
+  assert.match(source,/当前显示/);assert.match(source,/切换中/);assert.match(source,/最推荐/)
   assert.notEqual(rangeCardProfileKey(card(2)),rangeCardProfileKey(card(2,25)))
 })

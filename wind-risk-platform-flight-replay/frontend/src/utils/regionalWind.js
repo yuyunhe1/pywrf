@@ -25,7 +25,8 @@ export function summarizeRegionalWind(wind, heatmap, bounds, thresholds = {}) {
   const speedBands = { safe, notice, warning, danger }
   const bandCounts = limits.every((limit, i) => Number.isFinite(limit) && limit >= 0 && (!i || limit > limits[i - 1]))
     ? Array(WIND_BAND_LABELS.length).fill(0) : null
-  const hasLimit = Number.isFinite(danger) && danger > 0
+  const routeLimit = thresholds.max_route_wind_speed_mps ?? danger
+  const hasLimit = Number.isFinite(routeLimit) && routeLimit > 0
   const gridCount = (colEnd - colStart + 1) * (rowEnd - rowStart + 1)
   let validCount = 0, strongCount = 0, maxSpeed = 0, speedSum = 0, eastSum = 0, northSum = 0
 
@@ -41,7 +42,7 @@ export function summarizeRegionalWind(wind, heatmap, bounds, thresholds = {}) {
       speedSum += speed
       eastSum += u
       northSum += v
-      if (hasLimit && speed >= danger) strongCount++
+      if (hasLimit && speed >= routeLimit) strongCount++
       if (bandCounts) bandCounts[windBandIndex(speed, speedBands)]++
     }
   }

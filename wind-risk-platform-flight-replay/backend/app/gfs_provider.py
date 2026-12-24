@@ -222,6 +222,8 @@ def refresh_file_index() -> None:
     with ECCODES_LOCK:
         _discover_files.cache_clear()
         _get_grid_cached.cache_clear()
+    from .wind_warmup import schedule_gfs
+    schedule_gfs()
 
 
 def availability() -> dict:
@@ -664,12 +666,79 @@ def _get_grid_cached(
     return _read_grid_file(find_file(cycle, forecast_hour), level, bbox)
 
 
+def _native_fields(item: GfsFile, height: int):
+    """One pass over a regular GFS file instead of three separate cfgrib indexes.
+
+    Restrict this shortcut to the downloader's unambiguous, instantaneous
+    grids. Keep cfgrib for other scanning modes, multi-fields and missing data.
+    The caller holds ECCODES_LOCK, including during handle release.
+    """
+    import eccodes as ec
+    import xarray as xr
+
+    values = {}
+    grid_id = None
+    cycle = _parse_utc_label(item.cycle)
+    with item.path.open('rb') as stream, contextlib.suppress(ec.CodesInternalError):
+        while (message := ec.codes_grib_new_from_file(stream)) is not None:
+            try:
+                def number(key):
+                    return ec.codes_get_long(message, key)
+
+                if number('edition') != 2:
+                    return None
+                surface = number('typeOfFirstFixedSurface')
+                if surface not in (1, 103) or number('discipline') != 0:
+                    continue
+                category, parameter = number('parameterCategory'), number('parameterNumber')
+                if surface == 103 and category == 2 and parameter in (2, 3) and number('level') == height:
+                    name = 'u' if parameter == 2 else 'v'
+                elif surface == 1 and (category, parameter) == (3, 5):
+                    name = 'terrain'
+                else:
+                    continue
+                if (name in values or ec.codes_get(message, 'centre') != 'kwbc'
+                        or number('productDefinitionTemplateNumber') != 0
+                        or number('typeOfSecondFixedSurface') != 255
+                        or number('indicatorOfUnitOfTimeRange') != 1 or number('forecastTime') != item.forecast_hour
+                        or number('dataDate') != int(cycle.strftime('%Y%m%d')) or number('dataTime') != cycle.hour * 100
+                        or ec.codes_get(message, 'gridType') != 'regular_ll' or number('scanningMode') != 0
+                        or number('bitmapPresent') or number('numberOfMissing')):
+                    return None
+                if grid_id is None:
+                    grid_id = ec.codes_get(message, 'md5GridSection')
+                    coords = {'latitude': ec.codes_get_array(message, 'distinctLatitudes'),
+                              'longitude': ec.codes_get_array(message, 'distinctLongitudes')}
+                    shape = (number('Nj'), number('Ni'))
+                    if tuple(map(len, coords.values())) != shape:
+                        return None
+                elif grid_id != ec.codes_get(message, 'md5GridSection'):
+                    return None
+                # cfgrib's data variable dtype is float32 before normalization.
+                data = ec.codes_get_values(message).astype(np.float32).reshape(shape)
+                values[name] = xr.DataArray(data, coords=coords, dims=('latitude', 'longitude'))
+            finally:
+                ec.codes_release(message)
+        if len(values) == 3 and stream.tell() == item.path.stat().st_size:
+            return values['u'], values['v'], values['terrain']
+
+
 def _read_grid_file(item: GfsFile, level: str, bbox=None) -> WindGrid:
     """Decode an explicit immutable file, with the map's height conversion."""
     average_layer = is_average_layer(level)
     normalized_level, height = (AVERAGE_LAYER, None) if average_layer else normalize_agl_level(level)
+    native = None
+    if height in LOW_LEVEL_HEIGHTS_M and item.path.is_file():
+        try:
+            native = _native_fields(item, height)
+        except (ImportError, RuntimeError, KeyError, OSError, ValueError):
+            # A provider variant without the supported GRIB keys still uses
+            # the existing reader and its coverage / missing-variable errors.
+            pass
     try:
-        if average_layer:
+        if native is not None:
+            u_data, v_data, terrain_data = native
+        elif average_layer:
             samples = _interpolate_to_agl_heights(item.path, (250, 300, 350), bbox)
             u_data = samples[0][0].copy(data=(samples[0][0].values + 4 * samples[1][0].values + samples[2][0].values) / 6)
             v_data = samples[0][1].copy(data=(samples[0][1].values + 4 * samples[1][1].values + samples[2][1].values) / 6)
@@ -681,7 +750,8 @@ def _read_grid_file(item: GfsFile, level: str, bbox=None) -> WindGrid:
     except ValueError as exc:
         raise ValueError(f"failed to read {item.path.name} at {normalized_level}: {exc}") from exc
     lons, lats, u, v = normalize_grid(u_data, v_data, bbox)
-    terrain = _load_surface_height_grid(item.path, bbox, lons, lats)
+    terrain = (_normalize_surface_height(terrain_data, bbox, lons, lats) if native is not None
+               else _load_surface_height_grid(item.path, bbox, lons, lats))
     return WindGrid(
         lons=lons,
         lats=lats,

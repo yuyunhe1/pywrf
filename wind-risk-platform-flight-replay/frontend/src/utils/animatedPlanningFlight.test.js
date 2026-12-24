@@ -22,16 +22,22 @@ const wind = time => ({available:true,metadata:{dataset_id:'frozen',level,cycle:
   wind_time_model:model,wind_time_step_seconds:600},velocity:[2,0].map(value=>({
     header:{nx:2,ny:2,lo1:0,la1:1,dx:1,dy:1},data:Array(4).fill(value)}))})
 const flush = async () => { for(let i=0;i<40;i++) await Promise.resolve() }
-const setup = () => {
+const setup = ({ finish = async () => {} } = {}) => {
   let clock=0, sequence=0, state, current=true, finishCalls=0, plays=0, animation
   const timers=new Map(), requests=[], paints=[], published=[]
   const demo=createPlanningDemoController({requestFrame:async(_id,time)=>{requests.push(time);return wind(time)},
-    onChange:value=>{state=value},onComplete:()=>animation.drawn(),
-    setTimer:(run,ms)=>{assert.equal(ms,2000);timers.set(++sequence,{run,at:clock+ms});return sequence},clearTimer:id=>timers.delete(id)})
+    onChange:value=>{
+      if (value.active && value.index >= 0 && value.points !== state?.points && !value.loading) {
+        paints.push({at:clock,index:value.index,profile:value.profile})
+      }
+      state=value
+    },onComplete:()=>animation.drawn(),
+    setTimer:(run,ms)=>{assert.equal(ms,500);timers.set(++sequence,{run,at:clock+ms});return sequence},clearTimer:id=>timers.delete(id)})
   animation=createAnimatedPlanningFlight({isCurrent:()=>current,show:(value,options)=>demo.show(value,options),
-    stopPreview:()=>demo.dismiss(),publish:value=>published.push(value),play:()=>plays++})
-  animation.registerFinish(async()=>{finishCalls++})
-  const ack=()=>{if(state.pendingMapKey){demo.acknowledgeMap(state.pendingMapKey);paints.push({at:clock,index:state.index,profile:state.profile})}}
+    stopPreview:()=>demo.dismiss(),publish:value=>published.push(value),play:()=>plays++,
+    now:()=>clock,setTimer:(run,ms)=>{timers.set(++sequence,{run,at:clock+ms});return sequence},clearTimer:id=>timers.delete(id)})
+  animation.registerFinish(()=>{finishCalls++;return finish()})
+  const ack=()=>{if(state?.pendingMapKey) demo.acknowledgeMap(state.pendingMapKey)}
   const tick=async()=>{
     const [id,task]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0]
     timers.delete(id);clock=task.at;task.run();await flush();ack();await flush()
@@ -55,139 +61,89 @@ test('verified departure-range routes never enter the specified-time drawing or 
   }finally{app.demo.dispose()}
 })
 
-test('each verified improvement erases the visible line and starts at departure, even with a common prefix',async()=>{
+test('five seconds from the first accepted route, no rewinds during comparison, one final replay',async()=>{
   const app=setup(), first=route(), second=route(.06,90), best=route(.05,80)
-  try{
-    app.animation.receive(first);await flush();app.ack()
-    assert.equal(app.state().index,0)
+  try {
+    app.animation.receive(first,{comparison_remaining_seconds:5})
+    app.animation.receive(second,{comparison_remaining_seconds:4})
+    app.animation.receive(best,{comparison_remaining_seconds:2,display_updates:[first,second]})
+    app.animation.receive(route(.09,120))
+    assert.equal(app.timers.size,1)
+    assert.equal(app.requests.length,0)
     await app.tick()
-    assert.equal(app.clock(),2000)
-    assert.equal(app.state().index,1)
-    for (const revision of [second, best]) {
-      app.animation.receive(revision)
-      assert.deepEqual(app.state().points,[])
-      assert.equal(app.state().index,-1)
-      assert.equal(app.state().seconds,0)
-      assert.equal(app.state().profile,revision.flight_profile)
-      await flush();app.ack()
-      assert.equal(app.state().index,0)
-      assert.equal(app.state().mapTime,at(0))
-      assert.equal(app.finishCalls(),0)
-    }
-    assert.equal(app.requests.filter(time=>time===at(0)).length,3)
-    await app.drain()
-    const finalPaints=app.paints.filter(p=>p.profile===best.flight_profile)
-    assert.deepEqual(finalPaints.map(p=>p.index),finalPaints.map((_,i)=>i))
-    assert.equal(app.finishCalls(),1)
-    assert.equal(app.published.length,0) // Await the server's frozen final result.
-    await app.animation.terminal({...best,planning_message:'comparison complete'})
-    assert.equal(app.published.length,1)
-    assert.equal(app.plays(),1)
-    assert.deepEqual(app.published[0].points,best.points)
-    for(let i=1;i<finalPaints.length;i++) assert.equal(finalPaints[i].at-finalPaints[i-1].at,2000)
-    app.animation.receive(route(.08,70))
-    assert.equal(app.plays(),1)
-  }finally{app.demo.dispose()}
-})
-
-test('a last-moment improvement is drawn before playback; finish is requested only once',async()=>{
-  const app=setup(), first=route(), late=route(.06,70)
-  try{
-    app.animation.receive(first);await flush();app.ack();await app.drain()
-    assert.equal(app.finishCalls(),1)
-    const requests=app.requests.length
-    const done=app.animation.terminal(late)
-    assert.deepEqual(app.state().points,[])
-    assert.equal(app.plays(),0)
-    await flush();app.ack();await app.drain();await done
-    assert.ok(app.requests.length>requests)
-    assert.equal(app.timers.size,0)
-    assert.equal(app.finishCalls(),1)
-    assert.equal(app.plays(),1)
-    assert.deepEqual(app.published[0].points,late.points)
-  }finally{app.demo.dispose()}
-})
-
-test('improvements between polls each display a first leg, then the final route finishes and replays', async()=>{
-  const app=setup(),first=route(),middle=route(.05,90),best=route(.06,70)
-  try {
-    app.animation.receive(best,[first,middle])
-    const done=app.animation.terminal(best)
-    assert.equal(app.published.length,0)
-    await flush();app.ack();await app.drain();await done
-    const beginnings = app.paints.filter(p=>p.index===0)
-    assert.deepEqual(beginnings.map(p=>p.profile),[first,middle,best].map(r=>r.flight_profile))
-    assert.deepEqual(beginnings.map(p=>p.at),[0,2000,4000])
-    assert.ok(app.paints.slice(2).every(p=>p.profile===best.flight_profile))
-    assert.deepEqual(app.published,[best])
+    assert.equal(app.clock(),5000)
+    assert.equal(app.paints.length,0) // terminal response still in flight
     assert.equal(app.finishCalls(),0)
+    const done=app.animation.terminal(best)
+    await flush();app.ack();await app.drain()
+    assert.equal(await done,best)
+    assert.ok(app.paints.length >= 2)
+    for(const [i,paint] of app.paints.entries()) {
+      assert.equal(paint.profile,best.flight_profile)
+      assert.equal(paint.index,i)
+      assert.equal(paint.at,5000+i*500)
+    }
+    assert.equal(app.animation.receive(route(.05,75)),false)
     assert.equal(app.plays(),1)
-  } finally { app.demo.dispose() }
+    assert.deepEqual(app.published,[best])
+  } finally {app.demo.dispose()}
 })
 
-test('manual cancellation can retain the server-certified best without loading a second animation',async()=>{
-  const app=setup(), first=route(), final=route(.06,70)
+test('early exhaustive completion waits only the remaining server time, including a late first poll',async()=>{
+  for (const remaining of [4.2,0]) {
+    const app=setup(), first=route()
+    try {
+      app.animation.receive(first,{comparison_remaining_seconds:remaining})
+      const done=app.animation.terminal(first)
+      if (remaining) assert.equal(app.requests.length,0)
+      await flush();app.ack();await app.drain();await done
+      assert.equal(app.paints[0].at,remaining*1000)
+      assert.equal(app.clock(),app.paints.at(-1).at)
+      assert.equal(app.finishCalls(),0)
+      assert.equal(app.plays(),1)
+    } finally { app.demo.dispose() }
+  }
+})
+
+test('older nodes get a single finish request before drawing and can still deliver a better final result',async()=>{
+  const app=setup(), best=route(.03,80)
   try {
-    app.animation.receive(first);await flush();app.ack()
-    const count=app.requests.length
-    app.animation.cancel({retain:true,result:final})
-    assert.equal(app.requests.length,count)
-    assert.equal(app.plays(),0)
-    assert.deepEqual(app.published,[final])
-    await app.animation.done
-  } finally { app.demo.dispose() }
+    app.animation.receive(route())
+    await app.tick()
+    assert.equal(app.finishCalls(),1)
+    assert.equal(app.requests.length,0)
+    const done=app.animation.terminal(best)
+    await flush();app.ack();await app.drain();await done
+    assert.equal(app.finishCalls(),1)
+    assert.deepEqual(app.published,[best])
+  } finally {app.demo.dispose()}
 })
 
-test('late map acknowledgments and timers cannot append a superseded leg to the new line',async()=>{
+test('cancellation, replacement and stale timers cannot draw or replay a withheld route',async()=>{
+  for (const early of [true,false]) {
+    const app=setup(), first=route()
+    try {
+      app.animation.receive(first,{comparison_remaining_seconds:3})
+      assert.equal(app.animation.receive({...route(.07,70),dataset_id:'other'}),false)
+      if (early) app.animation.terminal(first)
+      const timer=[...app.timers.values()][0]
+      app.obsolete();timer.run();await flush()
+      assert.equal(await app.animation.terminal(first),null)
+      assert.equal(app.timers.size,0)
+      assert.equal(app.requests.length,0)
+      assert.equal(app.plays(),0)
+      assert.deepEqual(app.published,[])
+    } finally {app.demo.dispose()}
+  }
+})
+
+test('explicit retention picks the verified best without animating earlier geometry',async()=>{
   const app=setup(), first=route(), best=route(.06,70)
   try {
-    app.animation.receive(first);await flush();app.ack()
-    const [id,oldTimer]=[...app.timers][0]
-    app.timers.delete(id);oldTimer.run();await flush()
-    const oldKey=app.state().pendingMapKey
-    assert.ok(oldKey)
-    app.animation.receive(best);await flush()
-    assert.notEqual(app.state().pendingMapKey,oldKey)
-    app.demo.acknowledgeMap(oldKey);oldTimer.run()
-    assert.deepEqual(app.state().points,[])
-    app.ack()
-    assert.equal(app.state().index,0)
-    assert.equal(app.state().profile,best.flight_profile)
-    assert.equal(app.finishCalls(),0)
-  } finally { app.demo.dispose() }
-})
-
-test('early backend completion still displays every segment and holds the final leg for two seconds',async()=>{
-  const app=setup(), first=route()
-  try{
-    app.animation.drawn() // A completed local prefix cannot finish an unverified voyage.
-    assert.equal(app.animation.hasCandidate,false)
-    assert.equal(app.finishCalls(),0)
-    const complete=app.animation.terminal(first)
-    await flush();app.ack()
-    assert.equal(app.plays(),0)
-    await app.drain();await complete
-    assert.equal(app.finishCalls(),0)
-    assert.equal(app.plays(),1)
-    assert.equal(app.clock(),app.paints.length*2000)
-  }finally{app.demo.dispose()}
-})
-
-test('same geometry, worse scores, mixed forecasts and obsolete tasks cannot restart the animation',async()=>{
-  const app=setup(), first=route()
-  try{
-    app.animation.receive(first);await flush();app.ack()
-    const timers=[...app.timers.keys()]
-    app.animation.receive({...first,objective_cost:90})
-    app.animation.receive(route(.07,110))
-    app.animation.receive({...route(.07,70),dataset_id:'other'})
-    assert.deepEqual([...app.timers.keys()],timers)
-    assert.equal(app.requests.length,1)
-    app.obsolete()
-    assert.equal(app.timers.size,0)
-    app.animation.receive(route(.07,70))
-    await app.animation.done
-    assert.equal(app.plays(),0)
-    assert.equal(app.published.length,0)
-  }finally{app.demo.dispose()}
+    app.animation.receive(first)
+    app.animation.cancel({retain:true,result:best})
+    assert.deepEqual(app.published,[best])
+    assert.equal(app.requests.length+app.timers.size+app.plays(),0)
+    assert.equal(await app.animation.done,null)
+  } finally {app.demo.dispose()}
 })

@@ -10,11 +10,14 @@ import { getRouteChartSample, getWindChartSampleIndex } from '../utils/routeChar
 import DepartureWindowsSection from './DepartureWindowsSection.vue'
 import { formatReplayTime } from '../utils/flightReplay'
 import RecommendationPanel from './RecommendationPanel.vue'
+import PlanningCandidatePanel from './PlanningCandidatePanel.vue'
 
 const props = defineProps({
   metadata: Object,
   routeActive: Boolean,
   planningStatus: Object,
+  planningCandidates: Array,
+  selectedPlanningCandidate: String,
   analysis: Object,
   thresholds: Object,
   selectedSampleIndex: { type: Number, default: null },
@@ -28,7 +31,9 @@ const props = defineProps({
   adoptingRecommendation: Boolean,
   recommending: Boolean,
 })
-const emit = defineEmits(['sample-select', 'departure-select', 'depart-now', 'window-cancel','recommendation-preview','recommendation-adopt','recommendation-close','recommendation-cancel','recommendation-select'])
+const emit = defineEmits(['sample-select', 'departure-select', 'depart-now', 'window-cancel',
+  'recommendation-preview', 'recommendation-adopt', 'recommendation-close', 'recommendation-cancel',
+  'recommendation-select', 'planning-candidate-select'])
 let echarts, chartPromise, disposed = false
 const chartLoading = ref(false), chartError = ref('')
 const loadCharts = () => {
@@ -398,7 +403,9 @@ onBeforeUnmount(() => {
             :selected-id="recommendationSelected" :pending-id="recommendationPending" @select="$emit('recommendation-select',$event)"
             @preview="$emit('recommendation-preview',$event)" @adopt="$emit('recommendation-adopt',$event)"
             @close-preview="$emit('recommendation-close')" @cancel="$emit('recommendation-cancel')" />
-          <div v-if="!hasRoute" class="analysis-empty">
+          <PlanningCandidatePanel v-if="!hasRoute && planningCandidates?.length" :candidates="planningCandidates"
+            :selected-id="selectedPlanningCandidate" @select="emit('planning-candidate-select', $event)" />
+          <div v-else-if="!hasRoute" class="analysis-empty">
             <div class="assessment-illustration" aria-hidden="true">
               <svg viewBox="0 0 160 160" fill="none">
                 <circle cx="80" cy="80" r="65" class="radar-outer" />
@@ -413,7 +420,7 @@ onBeforeUnmount(() => {
               </svg>
             </div>
             <strong class="assessment-state-title">{{ planningStatus?.label || '开始一次通航评估' }}</strong>
-            <p>{{ planningStatus?.message || (planningStatus?.label ? '找到并验证航线后将在这里显示通航结果。' : '选择历史航线、在地图绘制，或设置起终点生成航线。') }}</p>
+            <p v-if="!planningStatus?.label || planningStatus.message !== planningStatus.label">{{ planningStatus?.message || (planningStatus?.label ? '找到并验证航线后将在这里显示通航结果。' : '选择历史航线、在地图绘制，或设置起终点生成航线。') }}</p>
             <span v-if="planningStatus?.label && Number.isFinite(planningStatus.elapsed)">已用时 {{ Math.floor(planningStatus.elapsed) }} 秒</span>
           </div>
           <template v-else>

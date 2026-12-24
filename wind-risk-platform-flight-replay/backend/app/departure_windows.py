@@ -6,6 +6,7 @@ between the displayed five-minute departure boundaries, without route search.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -149,7 +150,7 @@ def _geometry(points) -> tuple[list[tuple[float, float]], float]:
 
 def prepare_evaluation(points, frames: list[tuple[float, WindGrid]], speed: float, wind_limit: float,
                        shear_limit: float | None, coverage_start=None, coverage_end=None, source="wrf",
-                       wind_time_model=WIND_TIME_MODEL) -> Evaluation:
+                       wind_time_model=WIND_TIME_MODEL, *, only_departure: float | None = None) -> Evaluation:
     label = source.upper()
     points, distance = _geometry(points)
     if not math.isfinite(distance / speed):
@@ -177,15 +178,28 @@ def prepare_evaluation(points, frames: list[tuple[float, WindGrid]], speed: floa
 
     def add(weather: Interval, visit: CellVisit, kind: str, reason: str):
         departure = Interval(weather.start - visit.leave, weather.end - visit.enter, weather.left_closed, weather.right_closed)
+        if only_departure is not None and not departure.contains(only_departure):
+            return
         evaluation.issues.append(Issue(departure, weather, kind, reason, visit))
 
     times = [stamp for stamp, _ in frames]
+
+    def occupied_frames(visit):
+        if only_departure is None:
+            return times, frames
+        # Keep both neighbouring frames even for an exact boundary. This
+        # preserves open/closed endpoints, missing frames and GFS bracketing.
+        lo = max(0, bisect_left(times, only_departure + visit.enter) - 1)
+        hi = min(len(times), bisect_right(times, only_departure + visit.leave) + 1)
+        return times[lo:hi], frames[lo:hi]
+
     for visit in visits:
         checkpoint()
         add(Interval(-math.inf, times[0], True, False), visit, "missing", f"{label} 预报未覆盖完整飞行")
         add(Interval(times[-1], math.inf, False, True), visit, "missing", f"飞行结束超出 {label} 预报覆盖范围")
-        values = [(float(grid.u[visit.row, visit.col]), float(grid.v[visit.row, visit.col])) for _, grid in frames]
-        missing, unsafe = _vector_issues(times, values, wind_limit,evaluation.wind_time_model)
+        stamps, occupied = occupied_frames(visit)
+        values = [(float(grid.u[visit.row, visit.col]), float(grid.v[visit.row, visit.col])) for _, grid in occupied]
+        missing, unsafe = _vector_issues(stamps, values, wind_limit,evaluation.wind_time_model)
         for weather in missing:
             add(weather, visit, "missing", f"沿途 {label} 时次缺失或风矢量缺测")
         for weather in unsafe:
@@ -193,9 +207,10 @@ def prepare_evaluation(points, frames: list[tuple[float, WindGrid]], speed: floa
 
     if shear_limit is not None:
         for left, right, crossing in shear_contacts(visits):
+            stamps, occupied = occupied_frames(crossing)
             differences = [(float(grid.u[right] - grid.u[left]), float(grid.v[right] - grid.v[left]))
-                           for _, grid in frames]
-            missing, unsafe = _vector_issues(times, differences, shear_limit,evaluation.wind_time_model)
+                           for _, grid in occupied]
+            missing, unsafe = _vector_issues(stamps, differences, shear_limit,evaluation.wind_time_model)
             for weather in missing:
                 add(weather, crossing, "missing", f"沿途 {label} 时次缺失或风矢量缺测")
             for weather in unsafe:
@@ -203,14 +218,7 @@ def prepare_evaluation(points, frames: list[tuple[float, WindGrid]], speed: floa
     return evaluation
 
 
-def describe_evaluation(evaluation: Evaluation, now: datetime, speed: float, departure_end: datetime | None = None) -> dict:
-    stamp = now.timestamp()
-    end = evaluation.coverage_end
-    last_departure = end - evaluation.duration_s if end is not None else None
-    domain = Interval(stamp, min(last_departure, departure_end.timestamp()) if last_departure is not None and departure_end is not None
-                      else last_departure if last_departure is not None else stamp - 1)
-    unknown = [item for item in evaluation.issues if item.kind == "missing"]
-    matching = [item for item in evaluation.issues if item.departure.contains(stamp)]
+def describe_departure(evaluation, stamp, speed, matching):
     missing_now = [item for item in matching if item.kind == "missing"]
     current_status = "unknown" if evaluation.data_error or missing_now else "blocked" if matching else "allowed"
     first_issue = None
@@ -227,6 +235,19 @@ def describe_evaluation(evaluation: Evaluation, now: datetime, speed: float, dep
         }
     if reason is None:
         reason = "按当前时刻起飞，全程未触发风速或水平风切变硬约束"
+    return {"status": current_status, "departure_at": _iso(stamp), "arrival_at": _iso(stamp + evaluation.duration_s),
+            "reason": reason, "first_issue": first_issue}
+
+
+def describe_evaluation(evaluation: Evaluation, now: datetime, speed: float, departure_end: datetime | None = None) -> dict:
+    stamp = now.timestamp()
+    end = evaluation.coverage_end
+    last_departure = end - evaluation.duration_s if end is not None else None
+    domain = Interval(stamp, min(last_departure, departure_end.timestamp()) if last_departure is not None and departure_end is not None
+                      else last_departure if last_departure is not None else stamp - 1)
+    unknown = [item for item in evaluation.issues if item.kind == "missing"]
+    matching = [item for item in evaluation.issues if item.departure.contains(stamp)]
+    decision = describe_departure(evaluation, stamp, speed, matching)
     safe = [] if evaluation.data_error else _complement(domain, [item.departure for item in evaluation.issues])
     windows = []
     for interval in safe:
@@ -254,8 +275,7 @@ def describe_evaluation(evaluation: Evaluation, now: datetime, speed: float, dep
         "spatial_risk_model": SPATIAL_RISK_MODEL,
         "coverage_start": _iso(evaluation.coverage_start), "coverage_end": _iso(end),
         "latest_departure": _iso(last_departure), "coverage_incomplete": partial,
-        "current_departure": {"status": current_status, "departure_at": _iso(stamp),
-                              "arrival_at": _iso(stamp + evaluation.duration_s), "reason": reason, "first_issue": first_issue},
+        "current_departure": decision,
         "departure_windows": windows, "empty_reason": empty_reason,
     }
 
@@ -281,11 +301,11 @@ def evaluate_saved_route(route: dict, request, now: datetime | None = None, data
     shear = request.wind_shear
     shear_limit = shear.horizontal.hard_delta_wind_vector_ms if shear.enabled and shear.horizontal.enabled and shear.horizontal.hard_constraint_enabled else None
     key = (SPATIAL_RISK_MODEL, dataset.dataset_id, tuple(tuple(point[:2]) for point in route["points"]), route["level"], speed,
-           request.thresholds.danger, shear_limit)
+           request.thresholds.max_route_wind_speed_mps, shear_limit)
     with _CACHE_LOCK:
         evaluation = _CACHE.get(key)
         if evaluation is None:
-            evaluation = prepare_evaluation(route["points"], list(dataset.frames), speed, request.thresholds.danger, shear_limit,
+            evaluation = prepare_evaluation(route["points"], list(dataset.frames), speed, request.thresholds.max_route_wind_speed_mps, shear_limit,
                                             dataset.coverage_start, dataset.coverage_end, source=dataset.source,
                                             wind_time_model=dataset.time_model)
             if dataset.error:
@@ -296,5 +316,5 @@ def evaluate_saved_route(route: dict, request, now: datetime | None = None, data
         _CACHE.move_to_end(key)
     return {**describe_evaluation(evaluation, now, speed), "route_id": route["route_id"], "route_name": route["name"],
             "level": route["level"], "forecast_cycle": dataset.cycle, "dataset_id": dataset.dataset_id, "source": dataset.source,
-            "wind_speed_limit_mps": request.thresholds.danger,
+            "wind_speed_limit_mps": request.thresholds.max_route_wind_speed_mps,
             "horizontal_wind_shear_limit_mps": shear_limit}

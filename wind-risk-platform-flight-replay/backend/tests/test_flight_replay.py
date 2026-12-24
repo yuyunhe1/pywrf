@@ -91,6 +91,40 @@ def test_spatial_shear_is_checked_at_the_crossing_time_and_has_a_map_event():
     assert any(item["hard_constraint_triggered"] for item in result["analysis"]["wind_shear"]["horizontal_wind_shear_profile"])
 
 
+def test_shear_chart_reaches_route_endpoint_without_an_extra_measurement():
+    result = profile(dataset([(h, [0, 1, 2, 3, 4]) for h in range(4)]))
+    analysis = result["analysis"]
+    shear = analysis["wind_shear"]
+    bars = shear["horizontal_wind_shear_profile"]
+    assert bars[-1]["kind"] == "route_extent"
+    assert bars[-1]["horizontal_wind_shear"] is None
+    assert shear["horizontal_shear_evaluation_count"] == len(bars) - 1
+    assert bars[-2]["end_distance_km"] < bars[-1]["end_distance_km"]
+    assert bars[-2]["center_distance_km"] == pytest.approx(bars[-2]["end_distance_km"])
+    assert bars[-1]["end_distance_km"] == analysis["total_distance_km"]
+    assert bars[-1]["end_distance_km"] == pytest.approx(analysis["samples"][-1]["distance_km"])
+    assert not result["events"]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_single_departure_matches_full_window_evaluation_across_gaps_and_boundaries(native):
+    from dataclasses import replace
+    from app.departure_windows import describe_evaluation, prepare_evaluation
+    from app.wrf_native_schema import NATIVE_WRF_TIME_MODEL
+    hours = [0, 1, 2, 4, 5] if not native else [i / 6 for i in range(25) if i != 7]
+    data = dataset([(h, [-4, -4, 4, 4, 4] if i % 4 == 1 else
+                     [2, 2, np.nan, 2, 2] if i % 4 == 2 else [2, 2, 2, 2, 2]) for i, h in enumerate(hours)])
+    if native:
+        data = replace(data, frames=tuple((t, replace(g, wind_time_model=NATIVE_WRF_TIME_MODEL)) for t,g in data.frames))
+    oracle = prepare_evaluation(POINTS, data.frames, 24, 7.9, 5.4)
+    for minutes in (-1, 0, 9.999, 10, 30, 60, 70, 119.999, 120, 179, 240):
+        dt = BASE + timedelta(minutes=minutes)
+        expected = describe_evaluation(oracle, dt, 24)["current_departure"]
+        actual = profile(data, minutes=minutes, speed=24)["decision"]
+        assert (actual["status"], actual["first_issue"], actual["arrival_at"]) == (
+            expected["status"], expected["first_issue"], expected["arrival_at"])
+
+
 @pytest.mark.parametrize("data", [dataset([(0, 2), (2, 2), (3, 2)]), dataset([(0, 2), (1, 2)]), dataset([])])
 def test_missing_hours_or_forecast_end_produce_grey_segments_and_nulls(data):
     result = profile(data, minutes=30)

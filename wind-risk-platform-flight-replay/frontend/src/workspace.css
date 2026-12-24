@@ -18,6 +18,7 @@
   --region-gap: 14px;
   --region-min-height: 124px;
   --region-header-height: 44px;
+  --section-title-size: clamp(18px, 1.22vw, 20px);
   --section-band: linear-gradient(110deg, #247794 0%, #1d5472 43%, #15394f 100%);
   --section-line: #73d8e1;
   --ui-label: #b2cbd8;
@@ -33,7 +34,7 @@
 .workspace-header-actions { position: relative; z-index: 1; display: flex; align-items: center; grid-area: actions; justify-content: flex-end; gap: 8px; }
 .workspace-navigation { position: relative; z-index: 1; grid-area: navigation; justify-self: start; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; width: 100%; max-width: 1000px; min-width: 0; padding: 4px 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; overflow: visible; container-type: inline-size; }
 .workspace .workspace-navigation button, .workspace .workspace-tool { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-width: 0; width: auto; min-height: 38px; margin: 0; padding: 8px 10px; border: 1px solid transparent; color: #b9d4e2; background: transparent; white-space: nowrap; font-size: 14px; font-weight: 600; }
-.workspace .workspace-navigation button { --tab-edge-inset: 5px; isolation: isolate; min-height: 50px; padding: 8px 12px; font-size: clamp(13px, .94vw, 16px); letter-spacing: .02em; border: 0; border-radius: 0; color: #b1cddb; background: transparent; transition: color .18s, filter .18s; }
+.workspace .workspace-navigation button { --tab-edge-inset: 5px; isolation: isolate; min-height: 50px; padding: 8px 12px; font-size: clamp(16px, 2.04cqw, 20px); letter-spacing: .02em; border: 0; border-radius: 0; color: #b1cddb; background: transparent; transition: color .18s, filter .18s; }
 .workspace .workspace-navigation button:hover:not(:disabled), .workspace .workspace-tool:hover:not(:disabled) { color: #f0ffff; background: #31637d40; border-color: #89d2df80; }
 .workspace .workspace-navigation button[aria-selected="true"] { color: #f3ffff; font-weight: 750; background: transparent; text-shadow: 0 0 12px #a6faff38; filter: drop-shadow(0 3px 8px #49c6e426); }
 /* Parallel slanted edges give every tab a metal rim without tilting the label. */
@@ -75,6 +76,8 @@
 .workspace .panel-toggle:hover { color: #fff; background: #2b5868; border-color: #a3e9db; }
 .workspace .panel-toggle:hover, .workspace .panel-toggle:active { transform: none; }
 .panel-toggle svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.workspace .panel-toggle.has-notice { display: flex; gap: 3px; width: auto; padding: 0 9px 0 4px; white-space: nowrap; color: #d6f7ff; border-color: #80cddc88; }
+@media (max-width: 640px) { .workspace .panel-toggle.has-notice { top: calc(var(--workspace-header-height) + 70px); } }
 .compact-workspace:has(.panel-toggle.is-open) .panel-toggle:not(.is-open) { visibility: hidden; }
 .panel-body { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .control-tab-panel { display: grid; grid-template-rows: repeat(2, minmax(var(--region-min-height), 1fr)); gap: var(--region-gap); flex: 1 0 0; min-width: 0; min-height: calc(var(--region-min-height) * 2 + var(--region-gap)); }
@@ -131,7 +134,7 @@
   border-bottom: 1px solid #3d92ae94;
   border-radius: 0;
   color: #f3ffff;
-  font-size: 16px;
+  font-size: var(--section-title-size);
   font-weight: 750;
   line-height: 1.4;
   letter-spacing: .045em;
@@ -157,7 +160,7 @@
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 148 44' fill='none'%3E%3Cpath d='M0 38h35l12-12h25L96 2h52M19 44l22-22h22L84 1h35M60 44l16-16h20l16-16h36M109 44l15-15h24' stroke='%239be8ef' stroke-opacity='.36' stroke-width='1'/%3E%3Ccircle cx='47' cy='26' r='2.4' fill='%238be5e0' fill-opacity='.52'/%3E%3Cpath d='M139 7h6v6M139 37h6v-6' stroke='%239be8ef' stroke-opacity='.6' stroke-width='1.3'/%3E%3C/svg%3E") right center / auto 100% no-repeat;
   pointer-events: none;
 }
-.workspace .panel :is(.panel-content, .control-tab-panel) > section > .section-heading h2 { color: #f3ffff; gap: 8px; font-size: 16px; letter-spacing: .045em; }
+.workspace .panel :is(.panel-content, .control-tab-panel) > section > .section-heading h2 { color: #f3ffff; gap: 8px; font-size: inherit; letter-spacing: .045em; }
 .workspace .region-fold { display: grid; place-items: center; width: 26px; min-width: 26px; height: 24px; min-height: 24px; padding: 0; margin: 0; color: #c1edf1; border: 0; border-radius: 3px; background: #0e324f7d; }
 .region-fold svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform .18s; }
 .region-fold[aria-expanded="true"] svg { transform: rotate(180deg); }
@@ -303,7 +306,14 @@
 .workspace .leaflet-draw-edit-edit { --draw-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 16L16 4L20 8L8 20H4ZM14 6L18 10' fill='none' stroke='black' stroke-width='2'/%3E%3C/svg%3E"); }
 .workspace .leaflet-draw-edit-remove { --draw-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 6H20M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17' fill='none' stroke='black' stroke-width='2'/%3E%3C/svg%3E"); }
 .workspace .leaflet-disabled::after { opacity: .4; }
-.wind-legend-position { position: absolute; z-index: 665; left: var(--map-left); bottom: 12px; pointer-events: none; }
+.wind-legend-position {
+  position: absolute; z-index: 665; left: var(--map-left); right: var(--map-right); bottom: 12px;
+  display: flex; align-items: flex-end; gap: clamp(8px, 1vw, 12px); pointer-events: none;
+}
+.wind-legend-position > .wind-heat-legend { flex: none; }
+.wind-budget-dock { flex: 1 1 0; min-width: 0; max-width: 560px; container: search-budget / inline-size; }
+/* On narrow maps the progress card reaches the attribution in the lower right. */
+.compact-workspace .wind-legend-position:has(.wind-budget-dock) { bottom: max(20px, env(safe-area-inset-bottom, 0px)); }
 .wind-heat-legend { position: relative; width: 180px; padding: 9px; pointer-events: auto; color: #e1f3f7; background: linear-gradient(135deg, #193a4ff5, #0b2035fa 70%); border: 1px solid #a2d5d65c; border-radius: 4px 12px 4px 4px; box-shadow: 0 5px 20px #010b174d, inset 0 1px #dcfff012; }
 .wind-legend-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
 .wind-legend-heading strong { font-size: 14px; font-weight: 750; }
@@ -357,7 +367,31 @@
 .glass-dialog { --el-color-primary: #86dbce; --el-bg-color: #102238; --el-fill-color-blank: #0d1c2e; --el-text-color-primary: #edf7ff; --el-text-color-regular: #c4d7e7; --el-border-color: #51779166; max-height: calc(100vh - 36px); overflow-y: auto; background: var(--flight-surface) !important; border: 1px solid #94d3d24d !important; box-shadow: 0 20px 70px #0009, inset 0 1px #c7fff014 !important; }
 .glass-dialog .el-dialog__header { padding: 10px 12px 18px; border-bottom: 1px solid #83b8d730; }
 .glass-dialog .el-dialog__title { font-size: 19px; font-weight: 700; color: #daf4ee !important; text-shadow: none; letter-spacing: .035em; }
-.glass-dialog.settings-dialog { background: var(--flight-surface) !important; max-height: calc(100dvh - 24px); }
+.glass-dialog.settings-dialog { background: var(--flight-surface) !important; max-height: calc(100dvh - 24px); overflow-y: auto; scrollbar-width: thin; }
+.settings-content { container-type: inline-size; }
+.settings-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; align-items: end; }
+.settings-pair label { margin: 9px 0 6px; font-size: 14px; }
+.settings-content .settings-pair input:not([type=checkbox]):not([type=range]) { font-size: 16px; font-variant-numeric: tabular-nums; }
+.preset-heading { display: flex; align-items: center; justify-content: space-between; margin: 2px 0 9px; }
+.preset-heading span { color: var(--accent); font-size: 13px; }
+.aircraft-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.workspace .aircraft-presets button {
+  display: grid; gap: 4px; justify-items: center; margin: 0; padding: 10px 2px;
+  border-radius: 7px; border: 1px solid #42657e; background: #123047; color: #eaf9ff;
+}
+.aircraft-presets strong { font-size: 16px; }
+.aircraft-presets span { color: #c2dcea; font-size: 13px; font-variant-numeric: tabular-nums; }
+.workspace .aircraft-presets button:hover:not(:disabled) { border-color: #8edce7; background: #19455d; }
+.workspace .aircraft-presets button[aria-pressed=true] {
+  border-color: var(--accent); background: #164855; box-shadow: inset 0 -3px var(--accent); color: #fff;
+}
+.aircraft-presets button[aria-pressed=true] span { color: #a2f4df; }
+.preset-note { margin: 4px 0 0; color: #afc8d6; font-size: 12px; line-height: 1.5; }
+@container (max-width: 378px) {
+  .settings-pair { grid-template-columns: 1fr; }
+  .aircraft-presets { gap: 5px; }
+  .aircraft-presets span { font-size: 12px; letter-spacing: 0; }
+}
 .settings-content > section:last-child { margin-bottom: 0; }
 .glass-dialog .el-dialog__body { padding: 12px; }
 .glass-dialog button, .glass-dialog .el-table { font-size: 14px !important; }
@@ -373,11 +407,14 @@
 }
 @media (max-width: 1450px) {
   .workspace-node-status { display: none; }
-  .workspace .workspace-navigation button { font-size: 13px; gap: 6px; padding: 7px 11px; }
+  .workspace .workspace-navigation button { gap: 5px; padding: 7px 10px; }
   .workspace-brand h1 { font-size: 26px; }
   .workspace-brand p { font-size: 11px; letter-spacing: .02em; }
 }
-@container (max-width: 740px) {
+@container (min-width: 672px) and (max-width: 812px) {
+  .workspace-header .workspace-navigation .workspace-icon { display: none; }
+}
+@container (width < 672px) {
   .workspace-tab-label { display: none; }
   .workspace-tab-short { display: inline; }
 }
@@ -405,7 +442,7 @@
   .workspace-brand h1 { font-size: 22px; letter-spacing: .12em; }
   .workspace-brand .workspace-brand-description { display: none; }
   .workspace-brand .workspace-brand-compact { display: block; margin-top: 3px; font-size: 10px; letter-spacing: .01em; }
-  .workspace .workspace-navigation button { --tab-edge-inset: 5px; flex-direction: column; gap: 3px; min-height: 48px; padding: 4px 7px; font-size: 12px; line-height: 1.25; }
+  .workspace .workspace-navigation button { --tab-edge-inset: 5px; flex-direction: column; gap: 3px; min-height: 48px; padding: 4px 7px; font-size: clamp(13px, 3.8cqw, 16px); line-height: 1.25; }
   .workspace-header .workspace-navigation .workspace-icon { width: 16px; height: 16px; }
   .workspace-navigation { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; padding: 0; }
   .workspace .panel-content { padding: 10px; }

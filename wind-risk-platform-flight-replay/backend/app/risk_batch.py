@@ -99,7 +99,7 @@ class BatchRisk:
         samples = []
         limits = []
         cap = weather.request.peak_wind_limit_mps
-        limit = min(weather.request.thresholds.danger, cap) if cap is not None else weather.request.thresholds.danger
+        limit = min(weather.request.thresholds.max_route_wind_speed_mps, cap) if cap is not None else weather.request.thresholds.max_route_wind_speed_mps
         def collect(visit, cell, other, threshold):
             begin, end = departure + visit.enter, departure + visit.leave
             for stamp in (begin, *frame_boundaries(begin,end), end):

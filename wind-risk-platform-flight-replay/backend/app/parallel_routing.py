@@ -242,26 +242,33 @@ class ParallelPlanner(SegmentedPlanner):
                 return validation_stop.is_set() or bool(control and control.cancel.is_set())
         def validate(value):
             started = time.monotonic()
-            try:
-                with planning_scope(deadline, ValidationCancel()):
+            with planning_scope(deadline, ValidationCancel()):
+                result = None
+                try:
                     connection = value.get('connection_check')
-                    if connection and not self.weather.edge(*connection['points']).allowed(connection['departure']):
-                        return None
-                    value = {key:item for key,item in value.items() if key != 'connection_check'}
-                    return (accept or self._accept_default)(value)
-            finally:
-                self.stats['validation_seconds'] += time.monotonic() - started
+                    if not connection or self.weather.edge(*connection['points']).allowed(connection['departure']):
+                        candidate = {key: item for key, item in value.items() if key != 'connection_check'}
+                        result = (accept or self._accept_default)(candidate)
+                finally:
+                    self.stats['validation_seconds'] += time.monotonic() - started
+                if result is None:
+                    self.record_candidate_preview(value["points"])
+                return result
         compare_seconds = integer_setting("ROUTE_PLAN_SEGMENTED_IMPROVEMENT_SECONDS", 0)
         frontier_closed = False
         latest_windows = None
         sent_version = acknowledged_version = 0
         try:
+            worker_request = self.weather.request.model_dump(mode="json", exclude={"include_candidate_previews"})
             for role, item in workers.items():
                 item["connection"].send(dict(type="start", token=token, dataset=dataset_spec,
-                    request=self.weather.request.model_dump(mode="json"), bbox=self.bbox,
+                    request=worker_request, bbox=self.bbox,
                     algorithm=self.algorithm, deadline=deadline, weather_loading_mode=self.weather.loading_mode,
                     use_window_hints=self.use_window_hints))
                 sent.add(role)
+                # A short search can close before the other direction's first
+                # batch. Track the assigned process without claiming expansion.
+                self.worker_stats[role] = {"pid": item["process"].pid, "awaiting_first_batch": True}
             for points in self.weather.request.seed_routes:
                 self._candidate(points,'cached_seed')
             while True:

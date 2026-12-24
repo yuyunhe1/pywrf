@@ -5,11 +5,12 @@ aircraft's enter/leave offsets. A sweep retains point contacts and open frame
 ends; it never certifies an interval by checking only its two endpoints.
 """
 from collections import defaultdict
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 import heapq
 import math
 
-from .departure_windows import (Interval, _cell_visits, _intersection, _complement,
+from .departure_windows import (Interval, _cell_visits, _geometry, _intersection, _complement,
     _merge, prepare_evaluation, describe_evaluation)
 from .planning_control import checkpoint
 from .wind_time import held_vectors
@@ -65,14 +66,22 @@ def peak_envelope(observations, domain):
 
 
 class RouteRangeEvaluation:
-    def __init__(self, points, dataset, request, start, end):
+    def __init__(self, points, dataset, request, start, end, *, current_at=None):
         self.dataset, self.request = dataset, request
         self.start, self.end = start, end
         settings = request.wind_shear
         shear = (settings.horizontal.hard_delta_wind_vector_ms if settings.enabled and settings.horizontal.enabled
                  and settings.horizontal.hard_constraint_enabled else None)
-        self.check = prepare_evaluation(points, list(dataset.frames), request.average_ground_speed_mps,
-            request.thresholds.danger, shear, dataset.coverage_start, dataset.coverage_end,
+        frames = dataset.frames
+        if current_at is not None and frames:
+            # Include the independent depart-now verdict, all possible arrivals,
+            # and both neighbours at the edges (GFS interpolation / gap detection).
+            duration = _geometry(points)[1] / request.average_ground_speed_mps
+            lo = max(0, bisect_left(dataset.frame_stamps, min(start, current_at)) - 1)
+            hi = bisect_right(dataset.frame_stamps, max(end, current_at) + duration) + 1
+            frames = frames[lo:hi]
+        self.check = prepare_evaluation(points, frames, request.average_ground_speed_mps,
+            request.thresholds.max_route_wind_speed_mps, shear, dataset.coverage_start, dataset.coverage_end,
             source=dataset.source, wind_time_model=dataset.time_model)
         self.domain = Interval(max(start, self.check.coverage_start or start),
             min(end, (self.check.coverage_end or -math.inf)-self.check.duration_s))
@@ -82,7 +91,6 @@ class RouteRangeEvaluation:
         safe = _complement(self.domain, [issue.departure for issue in self.check.issues])
         if not safe:
             return
-        frames = list(dataset.frames)
         times = [t for t, _ in frames]
         observations, vectors = [], {}
         for visit in _cell_visits(points, frames[0][1], request.average_ground_speed_mps):

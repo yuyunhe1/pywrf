@@ -99,3 +99,14 @@ export async function pollRouteJob({ create, get, cancel, signal, onProgress, on
     if (jobId && !terminal) await Promise.resolve().then(() => cancel(jobId)).catch(() => {})
   }
 }
+// New nodes can send the complete flight profile once. Older servers return
+// the two legacy fields in full, so their results need no transformation.
+export const unpackPlanningState = state => {
+  const profile = state?.result?.flight_profile
+  if (!profile || !Array.isArray(state.profile_aliases)) return state
+  const result = { ...state.result }
+  for (const key of ['analysis', 'segments']) {
+    if (state.profile_aliases.includes(key) && !(key in result) && key in profile) result[key] = profile[key]
+  }
+  return { ...state, result }
+}

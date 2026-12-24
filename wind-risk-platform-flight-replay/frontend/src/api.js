@@ -1,13 +1,14 @@
 import axios from 'axios'
-import { pollRouteJob } from './utils/routePlanning.js'
+import { pollRouteJob, unpackPlanningState } from './utils/routePlanning.js'
 import { isDisplayableRoute } from './utils/routeQuality.js'
 import { taskOwner } from './utils/taskOwner.js'
-import { pollRecommendationJob } from './utils/recommendations.js'
+import { pollDepartureRange, pollRecommendationJob } from './utils/recommendations.js'
 import { createPageRouteCache,createPagePlanningGate } from './utils/pagePlanning.js'
 import { isV3Route, pollV3Windows, createWindowRequestCoordinator } from './utils/v3Windows.js'
 import { createWindRequestCache } from './utils/windRequestCache.js'
 import { decodeWindPacket, windFrameFields, WIND_FRAME_MIME } from './utils/windFrameCodec.js'
 import { weatherTimeParams } from './utils/mapSelection.js'
+import { PLANNING_SEGMENT_DISPLAY_MS } from './utils/planningDemo.js'
 
 const api = axios.create({ baseURL: '/api', timeout: 60000 })
 api.interceptors.response.use(undefined, error => {
@@ -141,7 +142,9 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
     planner_type: plannerType,
     aircraft_model: aircraftModel,
     planning_strategy: planningStrategy,
-    ...(plannerType !== 'wrf_v3' ? { stop_on_first_feasible: false, optimize_during_display: true, display_segment_seconds: 2,
+    ...(plannerType !== 'wrf_v3' ? { stop_on_first_feasible: false, optimize_during_display: true,
+      display_segment_seconds: PLANNING_SEGMENT_DISPLAY_MS / 1000,
+      include_candidate_previews: !progress.departureRange,
       prefer_simple_route: true, route_quality_extra_seconds: 10 } : {}),
     wind_shear: windShear,
     ...(plannerType === 'wrf_v3' ? { altitude_msl_m: progress.v3?.altitudeMslM ?? 300,
@@ -158,14 +161,16 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
     version=await api.get('/times',{params:{source:selection.source,auto_download:false,purpose:'planning'},signal:owner.signal,timeout:30000}).then(({data})=>data)
     if (progress.departureRange) {
       Object.assign(payload, progress.departureRange, { cycle:selection.cycle, planning_strategy:'wind_avoidance',
-        optimize_during_display:false, stop_on_first_feasible:false })
+        optimize_during_display:false, stop_on_first_feasible:false, compare_before_drawing:true })
       payload.seed_routes=pageRouteCache.seeds(payload,version)
-      return pollOwnedRecommendation(payload,{...progress,signal:owner.signal,
-        onCandidate:(value,state)=>{pageRouteCache.put(payload,version,value,epoch);progress.onCandidate?.(value,state)}})
+      return pollDepartureRange(payload,owner,request=>pollOwnedRecommendation(request,{...progress,signal:owner.signal,
+        onCandidate:(value,state)=>{pageRouteCache.put(request,version,value,epoch);progress.onCandidate?.(value,state)}}), progress.onStatus)
         .then(state=>state.result ? {...state.result,planning_status:state.status,planning_message:state.message}
           : {recommendation_only:true,workflow:state.workflow,planning_status:state.status,planning_message:state.message})
     }
-    const cached=pageRouteCache.get(payload,version)
+    // A matching cached route goes to the same solver as a seed. A standalone
+    // cache hit would skip both its objective recheck and the five-second search.
+    const cached=!progress.useRecommendations && pageRouteCache.get(payload,version)
     if (cached && !progress.forceReplan && isDisplayableRoute(cached)) {
       try {
         const profile=await getFlightProfile({...cached.route_context,points:cached.points,source:payload.source,
@@ -195,7 +200,8 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
   const tracked={...progress,signal:owner.signal,hasInitialResult:Boolean(restored),
     onCandidate:(value,state)=>{if(classic)pageRouteCache.put(payload,version,value,epoch);progress.onCandidate?.(value,state)}}
   if (progress.useRecommendations && plannerType !== 'wrf_v3') {
-    return pollOwnedRecommendation({ ...payload, cycle: selection.cycle, mode: 'specified_time' }, tracked).then(state => state.result
+    return pollOwnedRecommendation({ ...payload, cycle: selection.cycle, mode: 'specified_time',
+      compare_before_drawing: true, require_future_confirmation: true }, tracked).then(state => state.result
       ? { ...state.result, planning_status: state.status, planning_message: state.message }
       : { recommendation_only: true, workflow: state.workflow, planning_status: state.status, planning_message: state.message })
   }
@@ -204,29 +210,46 @@ export const planRoute = (selection, start, end, thresholds, plannerType = 'wa_l
     initialDisplayDelayMs: classic ? 0 : 30000,
     onCreated: (id) => {
       progress.onFinishReady?.(() => api.post(`/route/plan/jobs/${id}/finish`, null, { timeout: 15000 }))
-      return taskOwner?.attach(id)
+      return taskOwner?.attach(id, '/api/route/plan/jobs', payload)
     },
     create: () => api.post('/route/plan/jobs', payload, { timeout: 120000 }).then(({ data }) => data),
     get: (id, revision, signal, progressRevision) => api.get(`/route/plan/jobs/${id}`, {
-      params: { since_revision: Math.max(0, revision), since_progress_revision: Math.max(0, progressRevision ?? -1) }, signal, timeout: 15000,
-    }).then(({ data }) => data),
+      headers: taskOwner?.pollHeaders(id),
+      params: { view: 'single-profile', since_revision: Math.max(0, revision), since_progress_revision: Math.max(0, progressRevision ?? -1) }, signal, timeout: 15000,
+    }).then(({ data }) => unpackPlanningState(data)),
     cancel: (id) => api.delete(`/route/plan/jobs/${id}`, { timeout: 5000 }),
   })
 },{signal:progress.signal,onWaiting:()=>progress.onStatus?.({status:'waiting_for_previous',elapsed_seconds:0,message:'正在释放上次规划资源'})})
 export const getRecommendationJob = id => api.get(`/route/recommendation/jobs/${id}`).then(({ data }) => data)
 export const cancelRecommendationJob = id => api.delete(`/route/recommendation/jobs/${id}`, {timeout:6000}).then(({data})=>data)
+export const decideFutureSearch = (id, confirmationId, continueSearch, signal) =>
+  api.post(`/route/recommendation/jobs/${id}/future-decision`, {
+    confirmation_id: confirmationId, continue_search: continueSearch,
+  }, { headers: taskOwner?.pollHeaders(id), signal, timeout: 9000 }).then(({data})=>data)
 const pollOwnedRecommendation = (payload, progress = {}) => pollRecommendationJob({ ...progress,
+  quickPoll: payload.compare_before_drawing || (payload.mode === 'specified_time' && payload.optimize_during_display),
   initialDisplayDelayMs: payload.mode === 'departure_range' || payload.stop_on_first_feasible || payload.optimize_during_display ? 0 : 30000,
   // Keep the POST alive to learn its ID; the owner sequence cancels a late
   // creation even if the page has already moved to another request.
-  create: () => api.post('/route/recommendation/jobs', payload, { timeout: 120000 }).then(({ data }) => data),
+  create: () => api.post('/route/recommendation/jobs', payload, { timeout: 120000 }).then(({ data }) => {
+    // Overlap the departure frame with the search; the normal request joins
+    // this same cache entry. No map change until the validated profile agrees.
+    const hint = data.first_frame_hint
+    const time = Date.parse(hint?.departure_at)
+    if (hint?.dataset_id && Number.isFinite(time) && !progress.signal?.aborted) {
+      const stamp = new Date(Math.floor(time / 600000) * 600000).toISOString()
+      void getReplayWind(hint.dataset_id, stamp, progress.signal, { prefetch: true }).catch(() => {})
+    }
+    return data
+  }),
   get: (id, revision, progressRevision, workflowRevision, signal) => api.get(`/route/recommendation/jobs/${id}`, {
-    params: { since_revision: Math.max(0, revision), since_progress_revision: Math.max(0, progressRevision), since_workflow_revision: Math.max(0, workflowRevision) }, signal, timeout: 15000 }).then(({ data }) => data),
+    headers: taskOwner?.pollHeaders(id),
+    params: { view:'single-profile', since_revision: Math.max(0, revision), since_progress_revision: Math.max(0, progressRevision), since_workflow_revision: Math.max(0, workflowRevision) }, signal, timeout: 15000 }).then(({ data }) => unpackPlanningState(data)),
   cancel: id => api.delete(`/route/recommendation/jobs/${id}`, { timeout: 5000 }),
   onCreated: id => {
     progress.onCreated?.(id)
-    progress.onFinishReady?.(() => api.post(`/route/recommendation/jobs/${id}/finish`, null, { timeout: 15000 }))
-    return taskOwner?.attach(id, '/api/route/recommendation/jobs')
+    progress.onFinishReady?.(() => api.post(`/route/recommendation/jobs/${id}/finish`, null, { params: { view: 'ack' }, timeout: 15000 }))
+    return taskOwner?.attach(id, '/api/route/recommendation/jobs', payload)
   },
 })
 export const recommendRoute = (payload,progress={})=>planningGate.run(owner=>pollOwnedRecommendation(

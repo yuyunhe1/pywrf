@@ -26,9 +26,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from .sync import synchronize_gfs
 from .weather_views import WeatherViews
+from app.route_jobs import POLL_OWNER_HEADER
+from app.planning_http import job_response
 
 log = logging.getLogger("uvicorn.error")
-JOB = re.compile(r"(/api/route/(?:recommendation|plan)/jobs)(?:/([\w-]+)(?:/(finish|owner))?)?$")
+JOB = re.compile(r"(/api/route/(?:recommendation|plan)/jobs)(?:/([\w-]+)(?:/(finish|owner|future-decision))?)?$")
 STATE = Path(os.getenv("PLATFORM_STATE_DIR", Path(__file__).resolve().parents[3] / "data/platform_gateway"))
 TERMINAL = {"completed","cancelled","timed_out","failed"}
 VERSIONS = ("revision","progress_revision","workflow_revision")
@@ -294,7 +296,7 @@ class Gateway:
                     if j.cancelled: raise HTTPException(409,"旧规划请求已取消")
                     return j.snapshot()
                 if (j.body.get("client_instance_id")==owner and (j.body.get("client_request_sequence") or 0)<seq
-                        and not j.cancelled and not j.last.get("compute_finished")):
+                        and not j.cancelled and (j.last.get("status") not in TERMINAL or not j.last.get("compute_finished"))):
                     self.abandon(j)
                     if j.node=="local" and j.real:
                         self.spawn(self.cancel_page("local",owner,seq-1))
@@ -329,7 +331,12 @@ class Gateway:
         job=Job(path,body,node,pinned)
         self.jobs[job.id]=job
         self.spawn(self.launch(job))
-        return job.snapshot(status="queued")
+        state = job.snapshot(status="queued")
+        if (body.get('mode') == 'specified_time' and body.get('optimize_during_display')
+                and pinned.get('source') == 'wrf' and body.get('departure_at')):
+            # Only an immutable frame hint. No route may be shown before validation.
+            state['first_frame_hint'] = {'dataset_id': pinned['dataset_id'], 'departure_at': body['departure_at']}
+        return state
 
     async def launch(self,j):
         generation=j.generation
@@ -363,11 +370,19 @@ class Gateway:
         j.last={**j.last,**{k:v for k,v in state.items() if v is not None or k not in ("result","workflow")}}
         return state
 
-    async def poll(self,j,params):
+    async def poll(self,j,params,owner=None):
         j.last_seen=monotonic()
         if j.cancelled: return j.snapshot(status="cancelled",compute_finished=True)
         if j.error: return j.snapshot(status="failed",message=j.error,compute_finished=True)
-        if j.last.get("status") in TERMINAL and j.last.get("compute_finished"): return j.snapshot()
+        if j.last.get("status") in TERMINAL and j.last.get("compute_finished"):
+            state = j.snapshot()
+            for revision, field in (('revision', 'result'), ('progress_revision', 'search_progress'),
+                                    ('workflow_revision', 'workflow')):
+                if revision in state and params.get('since_' + revision) == str(state[revision]):
+                    state[field] = None
+                    if field == 'result':
+                        state.pop('display_updates', None)
+            return state
         if monotonic()-j.created>=7200:
             self.abandon(j)
             return j.snapshot(status="timed_out",compute_finished=True,message="规划达到总时限")
@@ -384,7 +399,9 @@ class Gateway:
                     query={k:max(-1,int(v)-generation*1_000_000) for k,v in params.items() if k in
                            ("since_revision","since_progress_revision","since_workflow_revision")}
                     query={k:v for k,v in query.items() if v>=0}
-                    r=await self.call(j.node,"GET",j.path+"/"+j.real,params=query,timeout=5)
+                    # Only forward what this reader supplied, never the owner from the stored POST.
+                    r=await self.call(j.node,"GET",j.path+"/"+j.real,params=query,timeout=5,
+                                      headers={POLL_OWNER_HEADER:owner} if owner else {})
                     if r.is_success:
                         if j.cancelled: return j.snapshot(status="cancelled",compute_finished=True)
                         j.lost_at=None
@@ -415,11 +432,29 @@ class Gateway:
                             return j.snapshot(server_reconnecting=True,message="正在等待可用的本机备用节点")
                         except HTTPException as exc:
                             j.error="本机无法使用原预报重新规划："+str(exc)
-                if j.node=="server" and not j.error and not j.last.get("compute_finished"):
+                if j.node=="server" and not j.error and j.last.get("status") not in TERMINAL:
                     return j.snapshot(server_reconnecting=True,message="正在重连服务器上的原规划任务")
             elif j.node=="local" and j.lost_at and monotonic()-j.lost_at>=15:
                 j.error="本机任务已失联，请检查本机后端"
         return j.snapshot()
+
+    async def decide_future_search(self, job, body, owner):
+        client, sequence = job.body.get('client_instance_id'), job.body.get('client_request_sequence')
+        if not client or sequence is None or owner != f'{client}:{sequence}':
+            raise HTTPException(403, '请在创建该规划的页面确认')
+        async with job.lock:
+            if (job.cancelled or self.jobs.get(job.id) is not job
+                    or self.sequences.get(client, (-1, 0))[0] != sequence):
+                raise HTTPException(409, '该规划已失效，请重新规划')
+            if not job.real:
+                raise HTTPException(503, '规划正在连接后端，请稍后重试')
+            response = await self.call(job.node, 'POST', job.path+'/'+job.real+'/future-decision',
+                                       json=body, headers={POLL_OWNER_HEADER:owner}, timeout=6)
+            if not response.is_success:
+                return public_response(response)
+            if job.cancelled or self.jobs.get(job.id) is not job:
+                return JSONResponse(job.snapshot(status='cancelled', compute_finished=True), status_code=409)
+            return JSONResponse(self.remember(job, response.json()), status_code=202)
 
     async def history_request(self,request,path,body):
         async with self.history_lock:
@@ -523,16 +558,33 @@ async def proxy(tail:str,request:Request):
             base,identifier,action=match.groups()
             if not identifier and method=="POST" and isinstance(body,dict) and body.get("planner_type")!="wrf_v3":
                 return JSONResponse(await g.create(base,body),status_code=202)
+            if action=='future-decision' and method=='POST':
+                job = g.jobs.get(identifier)
+                if job is None or job.path != base or base != '/api/route/recommendation/jobs':
+                    raise HTTPException(404, '推荐任务不存在或已过期')
+                return await g.decide_future_search(job, body, request.headers.get(POLL_OWNER_HEADER))
             if identifier in g.jobs:
                 j=g.jobs[identifier]
                 if base!=j.path: raise HTTPException(404,"任务不存在")
-                if method=="GET": return await g.poll(j,params)
+                if method=="GET" and not action:
+                    state = await g.poll(j,params,request.headers.get(POLL_OWNER_HEADER))
+                    if isinstance(state, Response): return state
+                    # Encoding a long profile must not stall the gateway's heartbeat loop.
+                    return await asyncio.to_thread(job_response, request, state)
                 if method=="DELETE":
                     return await g.cancel_job(j)
                 if action=="finish" and method=="POST":
                     if j.real and (j.node=="local" or g.healthy):
-                        return g.remember(j,(await g.call(j.node,"POST",base+"/"+j.real+"/finish")).json())
-                    return j.snapshot()
+                        upstream = await g.call(j.node,"POST",base+"/"+j.real+"/finish")
+                        if not upstream.is_success: return public_response(upstream)
+                        state = g.remember(j,upstream.json())
+                    else:
+                        state = j.snapshot()
+                    # The drawing client already holds the final geometry and
+                    # polls for terminal state independently of this notification.
+                    if params.get('view') == 'ack':
+                        return {'job_id':j.id, 'status':state['status'], 'revision':state.get('revision', 0)}
+                    return await asyncio.to_thread(job_response, request, state)
         if tail.startswith("route/planning-clients/") and method=="DELETE":
             client=tail.split("/")[-1]
             through=int(params.get("through",g.sequences.get(client,(-1,0))[0]))
@@ -593,6 +645,8 @@ async def proxy(tail:str,request:Request):
                     await g.weather_views.match_plan(node,pin,settings["map_revision"])
                 payload["dataset_id"]=pin["dataset_id"]
         headers={k:request.headers[k] for k in ("accept","content-type","if-none-match","range") if k in request.headers}
+        if method=="GET" and match and match.group(2) and not match.group(3) and POLL_OWNER_HEADER in request.headers:
+            headers[POLL_OWNER_HEADER]=request.headers[POLL_OWNER_HEADER]
         url_path="/api/"+quote(tail,safe="/")
         if method=="GET" and not replacement:
             headers["accept-encoding"]=request.headers.get("accept-encoding","identity")

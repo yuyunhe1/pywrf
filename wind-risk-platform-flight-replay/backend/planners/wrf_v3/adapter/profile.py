@@ -81,6 +81,7 @@ def build_profile(curve,provider,request,*,original_time=False,certify=True,cert
         elapsed_at=lambda parameter:float(timing.sol(parameter)[0])
     duration=elapsed_at(curve.end)
     limits=request.get("thresholds",{"safe":1.5,"notice":3.3,"warning":5.4,"danger":7.9})
+    route_limit=limits.get("max_route_wind_speed_mps",limits["danger"])
     samples=[]
     distance=0.
     previous_point=None
@@ -102,11 +103,11 @@ def build_profile(curve,provider,request,*,original_time=False,certify=True,cert
                         "ground_speed_mps":speed,"airspeed_mps":VA,
                         "flight_heading":heading_to_true(provider.coordinates,lon,psi),
                         "track_heading":heading_to_true(provider.coordinates,lon,math.atan2(tangent[1],tangent[0])),
-                        "risk":risk(magnitude,limits),"status":"blocked" if magnitude>=limits["danger"] else "allowed"})
+                        "risk":risk(magnitude,limits),"status":"blocked" if magnitude>=route_limit else "allowed"})
     certificate=certificate or (Certificate(curve,provider,request,provider.check).evaluate(departure) if certify else {"status":"unknown","reason":"等待连续区间检查"})
     bad=next((s for s in samples if s["status"]=="blocked"),None)
     status="blocked" if bad else certificate["status"]
-    reason=f"沿途风速达到 {limits['danger']:g} m/s 硬上限" if bad else certificate["reason"]
+    reason=f"沿途风速达到 {route_limit:g} m/s 硬上限" if bad else certificate["reason"]
     segments=[]
     weighted=tail=high=longest=continuous=0.
     for a,b in zip(samples,samples[1:]):

@@ -183,11 +183,10 @@ test('short particle replays reach arrival without refreshing the departure back
   app.controller.dispose()
 })
 
-test('automatic particle playback uses flight minutes at accelerated playback rates', async () => {
+test('automatic particle playback defaults to 600× and updates the map every 30 flight minutes', async () => {
   const app = particleReplay()
   await app.controller.setContext(route, configuration, windows)
   const wind = app.state().mapWind
-  app.controller.setRate(600)
   await app.controller.play()
   for (let tick = 1; tick <= 6; tick++) {
     const [id, callback] = app.timers.entries().next().value

@@ -1,6 +1,8 @@
 import { frameBracket, interpolateWindFrames } from './flightReplay.js'
 import { assessRouteQuality, isDisplayableRoute } from './routeQuality.js'
 
+export const PLANNING_SEGMENT_DISPLAY_MS = 500
+
 const frameMs = 600000
 const radians = value => value * Math.PI / 180
 const distance = (a, b) => 12742000 * Math.asin(Math.sqrt(Math.min(1,
@@ -27,8 +29,7 @@ const extendsPath = (prefix, points) => {
 const sameSegment = (a, b) => Math.abs(a.begin - b.begin) < .001 && Math.abs(a.end - b.end) < .001
   && extendsPath(a.points, b.points) && extendsPath(b.points, a.points)
 
-// The first verified candidate can animate before the 30-second publication.
-// Keep it stable until the normal stage/final callbacks select an improvement.
+// Only verified specified-time profiles are eligible for segmented drawing.
 export const isPlanningDemoCandidate = result => {
   const profile = result?.flight_profile
   return Boolean(result?.mode !== 'departure_range' && !result?.v3 && !result?.reference_route && !result?.wind_shear_fallback && !result?.endpoint_hard_block
@@ -59,72 +60,67 @@ export const createFirstFeasibleFlight = ({ isCurrent, stopPreview, publish, pla
   }
 }
 
-// Only a complete result can become the saved/replayed best. Earlier
-// improvements delivered in the same poll are for the blue-line animation.
-export const createAnimatedPlanningFlight = ({ isCurrent, show, stopPreview, publish, play, onFinishError = () => {} }) => {
-  let best, signature, identity, terminal = false, drawn = false, closed = false, finish, requested = false
-  let resolveDone
+// The node runs the comparison clock. A completed, exhaustive search can
+// return early; in that case only the remainder of the same window is held.
+export const COMPARISON_MS = 5000
+export function createAnimatedPlanningFlight({ isCurrent, show, stopPreview, publish, play,
+  onFinishError = () => {}, now = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout }) {
+  let best, identity, deadline, timer, finish, resolveDone
+  let terminal = false, drawing = false, closed = false, managed = false
   const done = new Promise(resolve => { resolveDone = resolve })
   const complete = () => {
-    if (closed || !isCurrent() || !terminal || !drawn || !best) return
+    if (!drawing || closed || !isCurrent()) return
     closed = true
-    stopPreview(); publish(best); play(); resolveDone(best)
+    stopPreview()
+    publish(best)
+    play()
+    resolveDone(best)
   }
-  const requestFinish = () => {
-    if (requested || terminal || !finish || !drawn || !best || !isCurrent()) return
-    const completedSignature = signature
-    void Promise.resolve().then(() => {
-      if (requested || closed || terminal || !isCurrent() || !drawn || signature !== completedSignature) return
-      requested = true
-      return finish()
-    }).catch(onFinishError)
-  }
-  const identityOf = result => JSON.stringify([result.dataset_id, result.departure_at,
-    result.level, result.average_ground_speed_mps])
-  const geometryOf = result => JSON.stringify([result.points, result.departure_at])
-  const worse = (candidate, previous) => Number.isFinite(previous?.objective_cost) && Number.isFinite(candidate.objective_cost)
-    && candidate.objective_cost > previous.objective_cost + 1e-9
-  const drawRoute = (result, geometry) => {
-    if (signature === geometry) return
-    signature = geometry; drawn = false
-    if (show(result, { restart: true }) === false) { drawn = true; requestFinish() }
-  }
-  const receive = (result, updates = [], animate = true) => {
-    if (closed || !isCurrent() || !isPlanningDemoCandidate(result)) return false
-    const key = identityOf(result)
-    if (identity && identity !== key) return false
-    if (worse(result, best)) return false
-    let previous = best
-    identity = key; best = result
-    if (!animate) return true
-    const next = geometryOf(result)
-    if (signature !== next) {
-      for (const update of updates) {
-        if (!isPlanningDemoCandidate(update) || identityOf(update) !== key || worse(update, previous) || worse(result, update)) continue
-        drawRoute(update, geometryOf(update))
-        previous = update
-      }
+  const freeze = () => {
+    if (closed || drawing || !best || !isCurrent()) return
+    if (!terminal) {
+      // Compatibility with an older node. Never use an acknowledgement as
+      // the final route: a better candidate may have won between polls.
+      if (!managed && finish) void Promise.resolve().then(() => isCurrent() && !closed && !terminal && finish()).catch(onFinishError)
+      return
     }
-    drawRoute(result, next)
-    complete()
+    drawing = true
+    if (show(best) === false) complete()
+  }
+  const receive = (result, state = {}) => {
+    if (closed || drawing || terminal || !isCurrent() || !isPlanningDemoCandidate(result)) return false
+    const key = JSON.stringify([result.dataset_id, result.departure_at, result.level, result.average_ground_speed_mps])
+    if ((identity && identity !== key) || (Number.isFinite(best?.objective_cost) &&
+        Number.isFinite(result.objective_cost) && result.objective_cost > best.objective_cost + 1e-9)) return false
+    identity = key
+    best = result
+    if (deadline == null) {
+      managed = Number.isFinite(state?.comparison_remaining_seconds)
+      const remaining = managed ? Math.min(COMPARISON_MS, Math.max(0, state.comparison_remaining_seconds * 1000)) : COMPARISON_MS
+      deadline = now() + remaining
+      timer = setTimer(() => { timer = undefined; freeze() }, Math.ceil(remaining))
+    }
     return true
   }
   return {
     receive, done,
     get hasCandidate() { return Boolean(best) },
-    registerFinish(callback) { finish = callback; requestFinish() },
-    drawn() { drawn = true; requestFinish(); complete() },
+    get comparisonEnds() { return deadline },
+    registerFinish(callback) { finish = callback },
+    drawn: complete,
     terminal(result) {
+      if (closed || terminal) return done
       if (result) receive(result)
       terminal = true
       if (!best) { closed = true; resolveDone(null) }
-      else complete()
+      else if (timer == null || now() >= deadline) { clearTimer(timer); freeze() }
       return done
     },
     cancel({ retain = false, result } = {}) {
       if (closed) return
-      if (retain && result) receive(result, [], false)
+      if (retain && result) receive(result)
       closed = true
+      clearTimer(timer)
       stopPreview()
       if (retain && best && isCurrent()) publish(best)
       resolveDone(null)
@@ -211,10 +207,10 @@ const initial = () => ({ active: false, completed: false, loading: false, verifi
 
 // No second weather LRU: requests and two-frame lookahead share the page cache.
 export const createPlanningDemoController = ({ requestFrame, requestFrames, onChange,
-  onError = () => {}, onComplete, setTimer = setTimeout, clearTimer = clearTimeout, holdMs = 2000, requireMapReady = true }) => {
+  onError = () => {}, onComplete, setTimer = setTimeout, clearTimer = clearTimeout,
+  holdMs = PLANNING_SEGMENT_DISPLAY_MS, requireMapReady = true }) => {
   let state = initial(), context, controller, timer, pending, prefetch, queued, generation = 0, sequence = 0
   let disposed = false, dismissed = false
-  const redraws = []
   const waiting = new Map()
   const emit = changes => { state = { ...state, ...changes }; if (!disposed) onChange(state) }
   const abort = () => {
@@ -260,14 +256,13 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
     emit({ index, points: prefix(index), verifiedVisible: context.verified, seconds: context.segments[index].end, completed: complete, loading: false,
       mapWind: data.wind, mapHeatmap: data.heatmap, mapTime: context.segments[index].at, mapKey: key,
       pendingMapWind: null, pendingMapHeatmap: null, pendingMapKey: null })
+    if (complete && !queued) { onComplete?.(); return }
     const current = generation
-    if (!complete || onComplete || redraws.length) timer = setTimer(() => {
+    timer = setTimer(() => {
       if (generation !== current) return
       timer = undefined
-      if (redraws.length) { startAt(redraws.shift(), 0, true); return }
       if (queued) { const next = queued; queued = undefined; apply(next, true); return }
       if (state.index + 1 < context.segments.length) void advance(state.index + 1)
-      else onComplete?.()
     }, holdMs)
   }
   const advance = async index => {
@@ -278,6 +273,18 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
     try {
       const pair = frameBracket(profile.frame_times, segment.at, profile.wind_time_model)
       if (!pair) throw Error('该航段的风场数据不足。')
+      // The same painted weather frame can be reused when its identity matches.
+      const shown = state.mapWind?.metadata
+      if (state.mapKey && state.mapHeatmap && state.mapTime === segment.at &&
+          shown?.dataset_id === profile.dataset_id && shown.level === profile.level &&
+          shown.wind_time_model === profile.wind_time_model) {
+        await Promise.resolve()
+        if (disposed || generation !== current || dismissed) return
+        pending = { index, key: state.mapKey, data: { wind: state.mapWind, heatmap: state.mapHeatmap } }
+        prepareNext(index)
+        commit()
+        return
+      }
       const frames = await Promise.all([...new Set(pair)].map(frame))
       if (disposed || generation !== current || dismissed) return
       const data = interpolateWindFrames(frames[0], frames[1] || frames[0], segment.at)
@@ -288,16 +295,17 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
       if (!requireMapReady) commit()
     } catch (error) {
       if (disposed || generation !== current || dismissed) return
-      if (redraws.length) { startAt(redraws.shift(), 0, true); return }
       pending = undefined
       emit({ loading: false, error: '分段风场加载失败，可重试或查看完整航线。', pendingMapKey: null, pendingMapWind: null, pendingMapHeatmap: null })
       onError(error)
     }
   }
-  const startAt = (next, index, clearLine = false) => {
+  const startAt = (next, index) => {
+    // A superseded canvas may already have drawn part of an unacknowledged
+    // frame. Require a fresh acknowledgement before reusing that background.
+    const reusableKey = pending ? null : state.mapKey
     abort(); context = next; controller = new AbortController()
-    emit({ active: true, completed: false, verifiedVisible: false, profile: next.profile, loading: true, error: '',
-      ...(clearLine ? { points: [], seconds: 0, index: -1 } : {}),
+    emit({ active: true, completed: false, verifiedVisible: false, mapKey: reusableKey, profile: next.profile, loading: true, error: '',
       pendingMapKey: null, pendingMapWind: null, pendingMapHeatmap: null })
     void advance(index)
     return true
@@ -319,20 +327,10 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
       return startAt(next, target)
   }
   return {
-    show(result, { replaceInvalid = false, restart = false } = {}) {
+    show(result, { replaceInvalid = false } = {}) {
       if (disposed || dismissed) return false
       let next
       try { next = planningDemoGeometry(result) } catch (error) { this.dismiss(); onError(error); return false }
-      if (restart) {
-        if (next.identity === (redraws.at(-1) || context)?.identity) return true
-        // Even a burst of revisions gets one visible leg per verified path.
-        // Once a leg is visible, an improvement interrupts the old path.
-        if (context?.verified && !state.error && (state.index < 0 || redraws.length)) {
-          redraws.push(next)
-          return true
-        }
-        return startAt(next, 0, true)
-      }
       if (next.identity === context?.identity) { context = next; emit({ profile: next.profile, verifiedVisible: next.verified && state.index >= 0 }); return true }
       if (context && !replaceInvalid && !extendsPath(context.points, next.points)) return false
       if (context && replaceInvalid && (timer || pending || state.loading)) { queued = next; return true }
@@ -340,7 +338,7 @@ export const createPlanningDemoController = ({ requestFrame, requestFrames, onCh
     },
     acknowledgeMap(key) { if (key && key === pending?.key && !dismissed) commit() },
     retry() { if (state.active && state.error) void advance(Math.min(state.index + 1, context.segments.length - 1)) },
-    dismiss() { abort(); redraws.length = 0; dismissed = true; context = undefined; emit(initial()) },
+    dismiss() { abort(); dismissed = true; context = undefined; emit(initial()) },
     reset() { this.dismiss(); dismissed = false },
     dispose() { this.dismiss(); disposed = true },
   }

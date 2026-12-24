@@ -70,6 +70,8 @@ def test_background_owner_heartbeats_keep_only_its_task_alive():
             sleep(.02)
         assert manager.snapshot(active['job_id'])['status'] == 'running'
         assert manager.jobs[lost['job_id']].future.done()
-        assert manager.snapshot(lost['job_id'])['status'] == 'cancelled'
+        lost_state = manager.snapshot(lost['job_id'])
+        assert lost_state['status'] == 'cancelled' and lost_state['cancel_reason'] == 'owner_timeout'
+        assert 'cancel_reason' not in manager.cancel_job(active['job_id'])
     finally:
         manager.shutdown()

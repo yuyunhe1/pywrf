@@ -20,7 +20,7 @@ from . import gfs_provider as gfs
 from .wind_provider import WindGrid
 from .wind_time import frame_time, WIND_TIME_STEP_SECONDS, WIND_TIME_MODEL
 from .forecast_store import IOStats, wrf_product, gfs_product, write_manifest
-from .grid_coverage import point_cells, SPATIAL_RISK_MODEL
+from .grid_coverage import axes, point_cells, SPATIAL_RISK_MODEL
 from .wrf_native_schema import NATIVE_WRF_TIME_MODEL, native_required, validate_record
 
 
@@ -205,14 +205,16 @@ def bracket(dataset: ForecastDataset, stamp: float):
     return dataset.frames[index - 1][1], dataset.frames[index][1], (stamp - times[index - 1]) / 3600
 
 
-def vector_at(dataset: ForecastDataset, stamp: float, lon: float, lat: float):
+def vector_at(dataset: ForecastDataset, stamp: float, lon: float, lat: float, *, prepared_axes=None):
     pair = bracket(dataset, stamp)
     if pair is None:
         return None
-    left, right, alpha = pair
-    if not min(left.lons) <= lon <= max(left.lons) or not min(left.lats) <= lat <= max(left.lats):
+    left = pair[0]
+    prepared = prepared_axes or axes(left)
+    xs, ys = prepared[0][0], prepared[1][0]
+    if not xs[0] <= lon <= xs[-1] or not ys[0] <= lat <= ys[-1]:
         return None
-    vectors = [cell_vector(dataset, stamp, row, col) for row,col in point_cells(left,(lon,lat))]
+    vectors = [_cell_vector(pair, row, col) for row,col in point_cells(left,(lon,lat),prepared)]
     if not vectors or any(vector is None for vector in vectors):
         return None
     # A closed-cell contact uses the worst wind, never an average that could
@@ -224,12 +226,20 @@ def cell_vector(dataset: ForecastDataset, stamp: float, row: int, col: int):
     pair = bracket(dataset, stamp)
     if pair is None:
         return None
+    return _cell_vector(pair, row, col)
+
+
+def _cell_vector(pair, row, col):
     left, right, alpha = pair
-    values = (float(left.u[row, col]), float(left.v[row, col]),
-              float(right.u[row, col]), float(right.v[row, col]))
-    if not all(map(math.isfinite, values)):
+    u, v = float(left.u[row, col]), float(left.v[row, col])
+    if not math.isfinite(u) or not math.isfinite(v):
         return None
-    return values[0] + alpha * (values[2] - values[0]), values[1] + alpha * (values[3] - values[1])
+    if left is right:
+        return u, v
+    ru, rv = float(right.u[row, col]), float(right.v[row, col])
+    if not math.isfinite(ru) or not math.isfinite(rv):
+        return None
+    return u + alpha * (ru - u), v + alpha * (rv - v)
 
 
 def wind_frame_arrays(dataset: ForecastDataset, stamp: float):

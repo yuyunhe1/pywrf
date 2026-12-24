@@ -88,3 +88,21 @@ test('pagehide also cancels a pending creation and forgets page-owned payloads',
   assert.equal(f.owner.clientId,'page-2')
   assert.equal(f.owner.nextSequence(),1)
 })
+
+test('owner polls stay scoped to the live submission when WebSockets are unavailable', () => {
+  const listeners = new Map(), requests = []
+  const target = { location: { protocol: 'https:', host: 'test' }, addEventListener: (k,v) => listeners.set(k,v) }
+  const owner = createTaskOwner({target, uuid: () => 'page', Socket: class { constructor() { throw Error('blocked') } },
+    schedule: () => 1, unschedule() {}, fetcher: url => requests.push(url)})
+  owner.nextSequence()
+  owner.attach('first', '/api/route/recommendation/jobs', {client_instance_id:'page', client_request_sequence:1})
+  assert.deepEqual(owner.pollHeaders('first'), {'X-Planning-Owner':'page:1'})
+  assert.deepEqual(owner.pollHeaders('someone-elses-job'), {})
+  owner.nextSequence()
+  assert.deepEqual(owner.pollHeaders('first'), {})
+  owner.attach('second', '/api/route/plan/jobs', {client_instance_id:'page', client_request_sequence:2})
+  assert.deepEqual(owner.pollHeaders('second'), {'X-Planning-Owner':'page:2'})
+  listeners.get('pagehide')()
+  assert.deepEqual(owner.pollHeaders('second'), {})
+  assert.ok(requests.includes('/api/route/planning-clients/page?through=2&forget=true'))
+})

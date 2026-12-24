@@ -7,6 +7,7 @@ import json
 import math
 from threading import Event, RLock
 from time import monotonic
+from uuid import uuid4
 
 from .departure_windows import prepare_evaluation, describe_evaluation
 from .detour_filter import DetourWeatherFilter
@@ -16,13 +17,14 @@ from .gfs_provider import _current_utc
 from .grid_coverage import SPATIAL_RISK_MODEL
 from .local_weather import LocalWeather
 from .models import FlightProfileRequest
-from .planning_control import planning_scope, current_control, checkpoint, PlanningCancelled, PlanningTimedOut
+from .planning_control import planning_scope, current_control, checkpoint, PlanningCancelled, PlanningTimedOut, PlanningFinished
 from .planning_limits import seconds_setting, integer_setting, memory_pressure
 from .planning_objective import OBJECTIVE_MODEL
 from .route_context import geometry_route
-from .route_jobs import RouteJobManager, TERMINAL
+from .route_jobs import AWAITING_FUTURE_CONFIRMATION, PlanningPause, RouteJobManager, TERMINAL
 from .route_options import build_strategy_cost_config
 from .route_service import haversine_km
+from .search_estimate import search_seconds
 from .segmented_routing import FIRST_SEARCH_COUNTERS
 from .temporal_plan_service import compute_temporal_plan
 from .wrf_timeline import iso
@@ -86,7 +88,18 @@ def specified_budget(request):
     min_flight = distance * 1000 / request.average_ground_speed_mps
     seconds = min(maximum, base if min_flight <= 3600 else math.ceil(base * min_flight / 3600))
     return dict(base_first_solution_seconds=base, first_solution_budget_seconds=seconds,
-                min_flight_seconds=min_flight)
+                min_flight_seconds=min_flight,
+                estimated_search_seconds=search_seconds(distance, min_flight, request.source))
+
+
+SPECIFIED_FAILURE_MESSAGES = {
+    'origin_wind_limit': '起点风速已达到航程上限。',
+    'first_solution_deadline': '当前风场下，搜索时限内未找到可行航线。',
+    'arrival_labels': '达到搜索状态上限，未找到可行航线。',
+    'exhausted_graph': '已搜索当前可用路径，未找到可行航线。',
+    'quality_unconfirmed': '未找到满足转弯要求的航线。',
+    'route_quality_retry_exhausted': '未找到满足转弯要求的航线。',
+}
 
 
 class Workflow:
@@ -126,7 +139,7 @@ class Workflow:
                and shear.horizontal.hard_constraint_enabled else None)
         with planning_scope(min(self.control.deadline,monotonic()+600),self.control.cancel):
             check=prepare_evaluation(points,list(self.dataset.frames),request.average_ground_speed_mps,
-                request.thresholds.danger,limit,self.dataset.coverage_start,self.dataset.coverage_end,source=self.dataset.source,
+                request.thresholds.max_route_wind_speed_mps,limit,self.dataset.coverage_start,self.dataset.coverage_end,source=self.dataset.source,
                 wind_time_model=self.dataset.time_model)
             result=describe_evaluation(check,self.analysis_from,request.average_ground_speed_mps)
         return {**result,'dataset_id':self.dataset.dataset_id,'source':self.dataset.source,'level':request.level}
@@ -185,6 +198,9 @@ class Workflow:
                 return monotonic() >= deadline
         def observe(value):
             nonlocal last_stats,quality_deadline
+            if 'estimated_search_seconds' in value:
+                self.update_attempt(record, status='searching', **value)
+                return
             if value.get('route_quality',{}).get('status')=='searching_alternative':
                 quality_deadline=value['route_quality']['retry_until_monotonic']
             if value.get('statistics') is not None: last_stats=value['statistics']
@@ -200,7 +216,8 @@ class Workflow:
                     self.update_attempt(record,status='preparing',first_solution_budget_seconds=budget,started_monotonic=started,queue_wait_seconds=started-queued)
                     with planning_scope(parent.deadline,Stop(),progress=observe,
                                         first_solution_deadline=started + budget if initial else None):
-                        req=self.request.model_copy(update={'departure_at':departure,'max_route_distance_km':None})
+                        req=self.request.model_copy(update={'departure_at':departure,'max_route_distance_km':None,
+                            'include_candidate_previews':initial and self.request.include_candidate_previews})
                         validator=None;converted={}
                         if self.request.mode=='fixed_route':
                             i=req.segment_index
@@ -346,17 +363,18 @@ class Workflow:
                          requested_attempt_status=status, requested_reason=reason, search_progress=None)
             if status=='data_insufficient' or (status=='resource_limit' and reason!='arrival_labels'):
                 detail=original.get('message') or ('缺少完整预报' if status=='data_insufficient' else '计算资源受限')
-                self.report({**outcome, 'stage':status, 'message':detail+'。指定时刻的全程通航情况尚未确认。'})
+                self.report({**outcome, 'stage':status, 'message':detail})
                 return
-            explanation={
-                'origin_wind_limit':'指定时刻起点风速已达到硬上限',
-                'first_solution_deadline':'指定时刻的首解搜索预算已用尽，全程通航情况尚未确认',
-                'arrival_labels':'指定时刻搜索已达到时间状态数量上限，全程通航情况尚未确认',
-                'exhausted_graph':'当前搜索图中未找到满足全程约束的路径',
-                'quality_unconfirmed':'指定时刻尚未确认符合转弯要求的完整航线',
-                'route_quality_retry_exhausted':'指定时刻尚未确认符合转弯要求的完整航线',
-            }.get(reason,'指定时刻尚未找到通过全程复核的路线')
-            self.report({**outcome, 'stage':'future_search','message':explanation+'，正在比较未来起飞时刻。'})
+            if not self.future_departures():
+                self.report({**outcome, 'stage':'completed','message':'当前预报没有可搜索的未来起飞时刻'})
+                return
+            reason_message = SPECIFIED_FAILURE_MESSAGES.get(reason, '当前风场下未找到可行航线。')
+            if self.request.require_future_confirmation:
+                self.report({**outcome, 'stage':AWAITING_FUTURE_CONFIRMATION,
+                    'confirmation_id':uuid4().hex, 'requested_reason_message':reason_message,
+                    'message':'等待确认是否搜索未来起飞时刻'})
+                return PlanningPause(self.continue_future_search)
+            self.report({**outcome, 'stage':'future_search','message':'正在搜索未来起飞时刻'})
         else:
             self.report({'stage':'baseline_windows','message':'正在评估原固定路径'})
             self.baseline=self.windows(self.request.points)
@@ -367,6 +385,16 @@ class Workflow:
                 self.report({'stage':'completed','detour_search_skipped':True,'search_progress':None,
                     'message':'相邻航点及允许绕行范围位于同一风场网格，无需绕行'})
                 return
+        return self.search_departures()
+
+    def continue_future_search(self):
+        # The original search worker has exited. Bind to the new planning
+        # scope while continuing with the same snapshot, deadline and seeds.
+        self.control = current_control()
+        self.analysis_from = max(self.reference, self.now())
+        return self.search_departures()
+
+    def future_departures(self):
         start=math.ceil(self.reference.timestamp()/60)*60
         finish=self.dataset.frames[-1][0]-self.specified_budget['min_flight_seconds']
         # +1h/+2h first, followed by the earlier unresolved 10-minute offsets.
@@ -374,10 +402,13 @@ class Workflow:
         if self.request.mode=='fixed_route': seeds.insert(0,start)
         seeds.extend(range(int(start+600),int(finish)+1,600))
         earliest=max(start,self.now().timestamp())
-        seeds=list(dict.fromkeys(value for value in seeds if earliest<=value<=finish))
+        return list(dict.fromkeys(value for value in seeds if earliest<=value<=finish))
+
+    def search_departures(self):
+        seeds = self.future_departures()
         if not seeds and self.request.mode=='specified_time':
             self.report({'stage':'completed','search_progress':None,
-                         'message':'当前预报覆盖内没有可继续比较且能覆盖最短航程的未来起飞时刻'})
+                         'message':'当前预报没有可搜索的未来起飞时刻'})
             return
         active={};index=0
         executor=ThreadPoolExecutor(max_workers=2,thread_name_prefix='departure-attempt')
@@ -408,9 +439,9 @@ class Workflow:
                         return
             self.report({'stage':'completed','search_progress':None,
                 'discarded_equivalent_detours':self.discarded_equivalent_detours,'message':
-                '已列出当前最早确认的方案；更早未确认时刻不代表不可飞' if self.cards else
+                '已找到可推荐的起飞方案' if self.cards else
                 '已丢弃同网格或相同风场的绕行，暂未发现改善窗口的有效绕行方案' if self.discarded_equivalent_detours else
-                '暂未找到已确认改善方案，未确认时段不代表全部不可飞'})
+                '未找到可推荐的未来起飞时刻' if self.request.mode=='specified_time' else '未找到可改善起飞窗口的绕行方案'})
         finally:
             # Also stop siblings after a resource-limited early return or failure.
             self.stopped.set()
@@ -425,6 +456,12 @@ class RecommendationJobManager(RouteJobManager):
         workflow=getattr(job,'workflow',None)
         if workflow is not None and status=='completed' and job.finish_requested.is_set():
             workflow.update(stage='completed',message=message)
+            if workflow.get('mode') == 'departure_range' and job.result:
+                job.result['range_comparison_complete'] = True
+                workflow.update(range_comparison_complete=True, search_progress=None)
+                for attempt in workflow.get('attempts', []):
+                    if attempt['status'] in {'queued', 'preparing', 'searching'}:
+                        attempt['status'] = 'stopped'
             job.workflow_revision+=1
         if workflow is not None and status in {'cancelled','timed_out','failed'}:
             if workflow.get('stage')!='forecast_changed': workflow['stage']=status
@@ -460,11 +497,53 @@ class RecommendationJobManager(RouteJobManager):
             state=self.submit(start,request,preparation_seconds=preparation_seconds)
             job=self.jobs[state['job_id']]
             job.request_token=token;job.workflow={};job.workflow_revision=0
+            if request.mode == 'departure_range' and request.compare_before_drawing:
+                job.first_search_summary = dict(status='queued', mode=request.mode, source=dataset.source,
+                    cycle=dataset.cycle, level=request.level, algorithm=request.planner_type)
             if request.mode == "specified_time":
                 job.first_search_summary = dict(status="queued", source=dataset.source, cycle=dataset.cycle,
                     dataset_id=dataset.dataset_id, level=request.level, algorithm=request.planner_type,
                     strategy=request.planning_strategy, **specified_budget(request))
         return self.snapshot(job.job_id)
+
+    def decide_future_search(self, job_id, decision, owner):
+        with self.lock:
+            job = self.jobs[job_id]
+            self._expire(job)
+            if (not job.client_instance_id or job.client_request_sequence is None
+                    or owner != f'{job.client_instance_id}:{job.client_request_sequence}'):
+                raise PermissionError('请在创建该规划的页面确认')
+            workflow = job.workflow
+            if (workflow.get('confirmation_id') != decision.confirmation_id or job.status in {'cancelled','timed_out','failed'}
+                    or workflow.get('stage') == 'forecast_changed'):
+                raise ValueError('该规划已失效，请重新规划')
+            previous = workflow.get('continue_future_search')
+            if previous is not None:
+                if previous != decision.continue_search:
+                    raise ValueError('该规划已收到确认结果')
+                return self.snapshot(job_id)
+            if job.status != AWAITING_FUTURE_CONFIRMATION or job.continuation is None:
+                raise ValueError('当前规划未在等待未来搜索确认')
+
+            workflow['continue_future_search'] = decision.continue_search
+            job.workflow_revision += 1
+            if not decision.continue_search:
+                message = '指定时刻未找到可行航线'
+                workflow.update(stage='future_declined',message=message)
+                self._finish(job, 'completed', message)
+                return self.snapshot(job_id)
+
+            continuation, job.continuation = job.continuation, None
+            job.owner_last_seen = monotonic()
+            job.status, job.message = 'queued', '等待搜索未来起飞时刻'
+            workflow.update(stage='future_search',message=job.message)
+
+            def resume(_request, publish):
+                self._report(job, {'message':'正在搜索未来起飞时刻'})
+                return continuation.resume() or {'points':[], 'planning_message':job.message}
+
+            job.future = self.executor.submit(self._run, job, resume, None)
+            return self.snapshot(job_id)
 
     def _report(self,job,value):
         checkpoint()
@@ -474,7 +553,16 @@ class RecommendationJobManager(RouteJobManager):
             clears_progress='search_progress' in value and value['search_progress'] is None
             progress=value.pop('search_progress',None)
             summary = getattr(job, "first_search_summary", None)
-            if summary:
+            if summary and summary.get('mode') == 'departure_range':
+                # Retain non-geographic timing information after page cleanup.
+                for key in ('estimated_search_seconds', 'queue_wait_seconds', 'range_phase', 'screen_frames',
+                            'screen_total', 'screened_minutes', 'screen_seconds', 'direct_minutes', 'anchor_delay', 'corridor_seconds',
+                            'probe_seconds', 'compared_departure_minutes', 'search_round', 'grid_departures', 'reachable_candidates',
+                            'round_started_seconds', 'round_budget_seconds'):
+                    if key in value:
+                        summary[key] = value[key]
+                summary['status'] = 'found' if job.first_feasible_elapsed_seconds is not None else 'searching'
+            elif summary:
                 # Keep only scalar counters until ordinary job expiry. Closing a
                 # page still discards geometry, endpoints, seeds and candidates.
                 attempts = value.get("attempts")
@@ -484,7 +572,7 @@ class RecommendationJobManager(RouteJobManager):
                     summary['status'] = value['requested_attempt_status']
                 if attempts and attempts[0].get("initial"):
                     first = attempts[0]
-                    for key in ("status", "first_solution_budget_seconds", "queue_wait_seconds", "first_feasible_seconds",
+                    for key in ("status", "first_solution_budget_seconds", "estimated_search_seconds", "queue_wait_seconds", "first_feasible_seconds",
                                 "preparation_seconds", "search_seconds", "elapsed_seconds", "stop_reason"):
                         if first.get(key) is not None:
                             summary[key] = first[key]
@@ -510,13 +598,18 @@ class RecommendationJobManager(RouteJobManager):
             with self.lock:
                 self._expire(job)
                 if job.status in TERMINAL: return
+                if job.finish_requested.is_set():
+                    raise PlanningFinished()
                 previous=(job.result or {}).get('selection_revision',-1)
                 if result['selection_revision'] > previous:
+                    self._accepted(job)
                     job.result=deepcopy(result)
+                    selection = job.result.pop('_range_selection', None)
+                    if selection:
+                        job.workflow.update(selection)
+                        job.workflow_revision += 1
                     job.score=(0,-result['selection_revision'])
                     job.revision+=1
-                    if job.first_feasible_elapsed_seconds is None:
-                        job.first_feasible_elapsed_seconds=monotonic()-job.created
                 job.message=result['planning_message']
             return
         if result is not None and result.get('points'):
@@ -529,6 +622,15 @@ class RecommendationJobManager(RouteJobManager):
             if getattr(job, "first_search_summary", None):
                 result["first_search_summary"] = job.first_search_summary.copy()
             current = getattr(job, 'workflow', {})
+            if current.get('mode') == 'departure_range' and 'estimated_search_seconds' in current:
+                result.setdefault('first_search_summary', {})
+                result['first_search_summary']['status'] = ('found' if result['feasible'] else
+                    job.status if job.status in TERMINAL else 'searching')
+                if job.status == 'running' and not result['result']:
+                    # No intermediate card geometry, attempt diagnostics, or
+                    # repeated deep copies during the comparison countdown.
+                    result.update(workflow_revision=job.workflow_revision, workflow=None)
+                    return result
             if current.get('mode') != 'departure_range' and not current.get('recommendations') and not current.get('baseline_windows'):
                 # No window boundary can move with wall time. _report already
                 # versions every state change; unchanged polls need no JSON scan.

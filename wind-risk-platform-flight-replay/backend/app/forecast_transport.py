@@ -15,12 +15,20 @@ from .wrf_timeline import ForecastDataset
 def describe_dataset(dataset):
     frames = []
     temporary = None
+    axes = []
+    axis_ids = {}
     for index, (stamp, grid) in enumerate(dataset.frames):
         from .planning_control import checkpoint
         checkpoint()
         metadata = {name: getattr(grid, name) for name in
                     ("cycle", "forecast_hour", "forecast_minutes", "wind_time_model", "level", "valid_time", "source", "cycle_bj", "valid_time_bj")}
-        item = dict(stamp=stamp, metadata=metadata, lons=grid.lons.tolist(), lats=grid.lats.tolist())
+        # All 289 WRF frames usually share the same axes. Serialize each exact
+        # pair once, while still supporting datasets with distinct coordinates.
+        key = (np.asarray(grid.lons, dtype=float).tobytes(), np.asarray(grid.lats, dtype=float).tobytes())
+        if key not in axis_ids:
+            axis_ids[key] = len(axes)
+            axes.append((grid.lons.tolist(), grid.lats.tolist()))
+        item = dict(stamp=stamp, metadata=metadata, axes=axis_ids[key])
         if isinstance(grid.u, LazyArray) and grid.u.product.descriptor:
             item["product"] = grid.u.product.descriptor
         else:
@@ -39,7 +47,7 @@ def describe_dataset(dataset):
         frames.append(item)
     body = dict(dataset_id=dataset.dataset_id, cycle=dataset.cycle, level=dataset.level, source=dataset.source,
                 coverage_start=dataset.coverage_start, coverage_end=dataset.coverage_end,
-                source_hashes=dataset.source_hashes, error=dataset.error, frames=frames, cache_dir=str(store_dir()))
+                source_hashes=dataset.source_hashes, error=dataset.error, frames=frames, axes=axes, cache_dir=str(store_dir()))
     body["signature"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     return body
 
@@ -47,8 +55,9 @@ def describe_dataset(dataset):
 def open_dataset(body):
     from . import wrf_cache_provider as wrf, gfs_provider as gfs
     stats, frames = IOStats(), []
+    axes = [(np.asarray(x), np.asarray(y)) for x, y in body['axes']]
     for item in body["frames"]:
-        grid = WindGrid(np.asarray(item["lons"]), np.asarray(item["lats"]), None, None, **item["metadata"])
+        grid = WindGrid(*axes[item['axes']], None, None, **item["metadata"])
         if "product" in item:
             spec = item["product"]
             path = Path(spec["path"])

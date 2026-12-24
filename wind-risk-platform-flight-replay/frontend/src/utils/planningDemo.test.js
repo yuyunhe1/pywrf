@@ -32,7 +32,7 @@ const setup = (options = {}) => {
     requestFrame: async (id, time) => { requests.push([id, time]); return frame(id, time) },
     requestFrames: async (id, times) => { batches.push(times); return times.map(t => frame(id, t)) },
     onChange: value => { state = value }, onError: error => errors.push(error),
-    setTimer: (callback, ms) => { assert.equal(ms, 2000); timers.set(++sequence, callback); return sequence },
+    setTimer: (callback, ms) => { assert.equal(ms, 500); timers.set(++sequence, callback); return sequence },
     clearTimer: id => timers.delete(id), ...options,
   })
   const acknowledge = () => controller.acknowledgeMap(state.pendingMapKey)
@@ -75,7 +75,7 @@ test('the visible first-solution timestamp excludes a painted search prefix unti
   assert.equal(app.state().verifiedVisible, true)
 })
 
-test('blue prefix and background commit only after matching draw acknowledgment; pause for two seconds', async () => {
+test('blue prefix and background commit only after matching draw acknowledgment; pause for half a second', async () => {
   const app = setup(), original = route(), before = JSON.stringify(original)
   app.controller.show(original); await flush()
   assert.equal(app.state().index, -1)

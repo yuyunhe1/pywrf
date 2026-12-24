@@ -4,6 +4,7 @@ import 'leaflet/dist/leaflet.css'
 import 'leaflet-velocity'
 import 'leaflet-velocity/dist/leaflet-velocity.css'
 import { onBeforeUnmount, onMounted, watch, ref, computed } from 'vue'
+import SearchBudgetBar from './SearchBudgetBar.vue'
 import { createWindSpeedCanvasLayer } from '../layers/WindSpeedCanvasLayer'
 import { getRouteChartSample } from '../utils/routeChartSelection'
 import { formatReplayTime } from '../utils/flightReplay'
@@ -13,6 +14,7 @@ import { mergeSearchCorridors } from '../utils/searchCorridors'
 import { RECOMMENDATION_COLORS } from '../utils/recommendations'
 import { windBandIndex, WIND_BAND_COLORS, WIND_BAND_LABELS } from '../utils/windBands.js'
 import { createFrameRenderGate } from '../utils/frameRenderGate.js'
+import { createTileQueue } from '../utils/tileQueue.js'
 
 const props = defineProps({
   wind: Object,
@@ -32,6 +34,8 @@ const props = defineProps({
   layoutInsets: { type: Object, default: () => ({ left: 12, right: 12 }) },
   dockHeight: { type: Number, default: 0 },
   searchProgress: Object,
+  searchBudget: Object,
+  candidatePreview: Object,
   recommendations: Array,
   recommendationPreview: Boolean,
   detourEndpoints: Array,
@@ -40,6 +44,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['point-click', 'route-created', 'zoom-changed', 'view-change', 'drawing-point-add', 'drawing-point-move', 'wind-frame-ready'])
 const frameGate = createFrameRenderGate((key) => emit('wind-frame-ready', key))
+const budgetDock = ref(null)
 
 let map
 let heatLayer
@@ -64,13 +69,18 @@ let viewTimer
 // WRF/WPS domain center near Wuhu Aerospace Industrial Park, about 10 km x 10 km.
 const CHINA_INITIAL_BOUNDS = [[18.0, 73.0], [54.0, 135.0]]
 
-const searchLines = computed(() => props.customDrawing?.active || !props.layers.route ? [] : mergeSearchCorridors(props.searchProgress))
+const searchLines = computed(() => {
+  if (props.customDrawing?.active || !props.layers.route) return []
+  if (props.candidatePreview) return [{ direction: 'preview', points: props.candidatePreview.points }]
+  return mergeSearchCorridors(props.searchProgress)
+})
 const renderSearchCorridors = () => {
   if (!searchGroup) return
   searchGroup.clearLayers()
   for (const line of searchLines.value) {
     for (const style of [{ color: '#0f172a', weight: 6, opacity: .9, className: 'search-corridor-outline' },
-      { color: '#00f3ff', weight: 4, opacity: 1, className: `search-corridor search-corridor-${line.direction}` }]) {
+      { color: line.direction === 'preview' ? '#ffd08a' : '#00f3ff', weight: 4, opacity: 1,
+        className: `search-corridor search-corridor-${line.direction}` }]) {
       L.polyline(line.points.map(([lon, lat]) => [lat, lon]), {
         pane: 'searchCorridorPane', ...style, dashArray: '10 8', dashOffset: '0',
         lineCap: 'round', lineJoin: 'round', interactive: false,
@@ -398,9 +408,10 @@ const focusArea = (target) => {
     const viewport = map.getSize()
     const leftPadding = Math.min(props.layoutInsets.left + 20, viewport.x / 2 - 20)
     const rightPadding = Math.min(props.layoutInsets.right + 20, viewport.x / 2 - 20)
+    const bottomHeight = Math.max(props.dockHeight, budgetDock.value?.offsetHeight ?? 0)
     map.flyToBounds(target.bounds, {
       paddingTopLeft: [leftPadding, Math.min(130, viewport.y / 3)],
-      paddingBottomRight: [rightPadding, Math.min(props.dockHeight + 48, viewport.y / 3)],
+      paddingBottomRight: [rightPadding, Math.min(bottomHeight + 48, viewport.y / 3)],
       maxZoom: target.maxZoom || 11,
       duration: 0.8,
     })
@@ -452,7 +463,7 @@ watch([() => props.analysis?.samples, () => props.flightMode, () => props.flight
   () => props.recommendationPreview, () => props.planner?.startText, () => props.planner?.endText,
   () => props.planner?.points, () => props.customDrawing?.active, () => props.planningPoints], renderRoute)
 watch(() => [props.aircraftPosition, props.flightMode, props.layers.route, props.customDrawing?.active], renderFlightProgress, { deep: true })
-watch(() => [props.selectedSampleIndex, props.analysis?.samples, props.layers.route, props.customDrawing?.active], renderRouteSelection, { deep: true, flush: 'post' })
+watch([() => props.selectedSampleIndex, () => props.analysis?.samples, () => props.layers.route, () => props.customDrawing?.active], renderRouteSelection, { flush: 'post' })
 
 onMounted(() => {
   map = L.map('wind-map', { zoomControl: false, attributionControl: true }).fitBounds(CHINA_INITIAL_BOUNDS, { padding: [12, 12] })
@@ -477,10 +488,14 @@ onMounted(() => {
   map.getPane('flightProgressPane').style.pointerEvents = 'none'
   map.createPane('customRoutePane')
   map.getPane('customRoutePane').style.zIndex = 625
-  L.tileLayer('/api/map-tiles/{z}/{x}/{y}.png', {
+  const tiles = createTileQueue()
+  const basemap = L.gridLayer({
     maxZoom: 18,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-  }).addTo(map)
+  })
+  basemap.createTile = ({ z, x, y }, done) => tiles.add(document.createElement('img'), `/api/map-tiles/${z}/${x}/${y}.png`, done)
+  basemap.on('tileunload', ({ tile }) => tiles.remove(tile))
+  basemap.addTo(map)
   routeGroup = L.featureGroup().addTo(map)
   searchGroup = L.layerGroup().addTo(map)
   recommendationGroup = L.layerGroup().addTo(map)
@@ -523,7 +538,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="map-viewport">
     <main id="wind-map" class="wind-map"></main>
-    <div v-if="searchLines.length" class="search-corridor-status" role="status" :style="{ left: `${layoutInsets.left + 12}px` }">
+    <div v-if="searchLines.length && !candidatePreview" class="search-corridor-status" role="status" :style="{ left: `${layoutInsets.left + 12}px` }">
       <span style="color: #00f3ff">候选航线 · 虚线</span>
     </div>
     <div class="wind-legend-position">
@@ -557,6 +572,9 @@ onBeforeUnmount(() => {
             <b>{{ feel.name }}</b> {{ feel.description }}
           </p>
         </div>
+      </div>
+      <div v-if="searchBudget" ref="budgetDock" class="wind-budget-dock">
+        <SearchBudgetBar :budget="searchBudget" />
       </div>
     </div>
   </div>

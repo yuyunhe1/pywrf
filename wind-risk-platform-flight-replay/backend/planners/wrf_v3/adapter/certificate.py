@@ -34,7 +34,8 @@ def shear_limit(request):
 class Certificate:
     def __init__(self,curve,provider,request,check=lambda:None):
         self.curve,self.provider,self.check=curve,provider,check
-        self.wind_limit=float(request.get("thresholds",{}).get("danger",7.9))
+        limits=request.get("thresholds",{})
+        self.wind_limit=float(limits.get("max_route_wind_speed_mps",limits.get("danger",7.9)))
         self.shear_limit=shear_limit(request)
         self.boxes=0
         self.reason=""

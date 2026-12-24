@@ -99,8 +99,18 @@ export function createPagePlanningGate({owner,cancelPage,wait=ms=>new Promise(re
           await stop(previous)
         }
         if (ticket.controller.signal.aborted) throw abortError()
+        const renewSequence=async()=>{
+          // A recovered tab must not reattach to the expired idempotency key
+          // or supersede a job started while the tab was suspended.
+          await stop(ticket)
+          if (active!==ticket || ticket.controller.signal.aborted || !ticket.client ||
+              owner.clientId!==ticket.client) throw abortError()
+          ticket.stopping=undefined
+          ticket.sequence=owner.nextSequence()
+          return ticket.sequence
+        }
         const result=await execute({signal:ticket.controller.signal,client_instance_id:ticket.client,
-          client_request_sequence:ticket.sequence})
+          client_request_sequence:ticket.sequence,renewSequence})
         if (ticket.controller.signal.aborted) throw abortError()
         return result
       } catch (reason) {

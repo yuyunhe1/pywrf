@@ -16,6 +16,7 @@ from .route_jobs import candidate_score
 from .route_options import (build_strategy_cost_config, describe_aircraft_model, describe_strategy,
                             normalize_aircraft_model, normalize_planning_strategy)
 from .local_weather import LocalWeather
+from .search_estimate import forecast_search_seconds
 from .segmented_routing import FIRST_SEARCH_COUNTERS, SegmentedPlanner, MODEL as SEARCH_MODEL
 from .temporal_routing import TemporalSearchExhausted
 from .wrf_timeline import get_dataset, iso, load_dataset, load_gfs_dataset, vector_at
@@ -53,7 +54,7 @@ def prepare_temporal_request(request):
     return request, dataset
 
 
-def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, candidate_validator=None):
+def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, candidate_validator=None, *, range_proposal=None):
     checkpoint()
     strategy = normalize_planning_strategy(request.planning_strategy)
     aircraft = normalize_aircraft_model(request.aircraft_model)
@@ -112,7 +113,7 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
     if start_wind is None:
         return empty("data_insufficient", f"起飞时刻的起点缺少 {label} 风场，未生成航线")
     start_speed = math.hypot(*start_wind)
-    if start_speed >= request.thresholds.danger:
+    if start_speed >= request.thresholds.max_route_wind_speed_mps:
         return {**empty("no_feasible_route", "起飞时刻的起点风速达到硬上限，无法起飞"),
                 "reason_code": "origin_wind_limit"}
     # vector_at checks every closed cell touching the start and returns its
@@ -129,11 +130,17 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
     ):
         return empty("data_insufficient", f"{label} 预报时次缺失或未覆盖最短航程的到达时刻，未生成航线")
     try:
-        weather = LocalWeather(dataset, request, config)
+        weather = LocalWeather(dataset, request, config, loading_mode='local' if range_proposal is not None else None)
     except MemoryError as exc:
         return empty("resource_limit", str(exc))
     diagnostics["weather_loading_mode"] = weather.loading_mode
     diagnostics["full_field_load_seconds"] = weather.stats["full_field_load_seconds"]
+    if (parent and getattr(request, 'compare_before_drawing', False) and specified_deadline is not None
+            and parent.progress is not None):
+        flight = earliest - departure
+        estimate = forecast_search_seconds(weather, departure, flight, flight * weather.speed / 1000)
+        parent.progress(dict(estimated_search_seconds=estimate,
+                             preparation_seconds=diagnostics['full_field_load_seconds']))
     if integer_setting("ROUTE_PLAN_SEARCH_FULL_DOMAIN", 1):
         grid = weather.grid
         bbox = [float(min(grid.lons)), float(min(grid.lats)), float(max(grid.lons)), float(max(grid.lats))]
@@ -187,7 +194,7 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
         # It must improve the very same objective and pass continuous hazards.
         if direct_cost is None:
             direct_cost = cost if points == direct_points else weather.route_cost(direct_points)
-        if direct_cost <= cost:
+        if range_proposal is None and direct_cost <= cost:
             cost = direct_cost
             candidate = {**candidate, "points": [request.start, request.end], "search_phase": "searched_shortcut"}
             if points != direct_points:
@@ -252,6 +259,17 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
                 quality_progress('resolved',assessment)
             return result
         return None
+
+    if range_proposal is not None:
+        # The interval screen proposes, but cannot publish. Go back to the
+        # frozen scalar data and the same full-flight verifier as graph search.
+        points = clean_points(range_proposal)
+        started = time.monotonic()
+        cost = weather.route_cost(points, scalar=True)
+        if not math.isfinite(cost):
+            return None
+        return verify_geometry(dict(planner_type=planner_type, search_phase='range_corridor'),
+                               started, points, cost, {}, interim=True)
 
     def accept(candidate):
         nonlocal validation_seconds, direct_cost

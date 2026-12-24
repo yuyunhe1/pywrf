@@ -12,6 +12,15 @@ const frame = (east, north = Array(9).fill(0)) => windFrameFields({
 const summarize = (fields, bounds = [-0.5, -0.5, 2.5, 2.5]) =>
   summarizeRegionalWind(fields.wind, fields.heatmap, bounds, thresholds)
 
+test('changing the voyage limit updates exceedances without changing wind bands', () => {
+  const { wind, heatmap } = frame([1, 2, 3, 1, 2, 3, 1, 2, 3])
+  const at = limit => summarizeRegionalWind(wind, heatmap, [-0.5, -0.5, 2.5, 2.5],
+    { ...thresholds, max_route_wind_speed_mps: limit })
+  assert.equal(at(2).strongShare, 2 / 3)
+  assert.equal(at(8).strongShare, 0)
+  assert.deepEqual(at(2).bandShares, at(8).bandShares)
+})
+
 test('regional wind uses the same intersecting cells as the map, including threshold equality', () => {
   const east = [99, 99, 99, 99, 3, 0, 99, 99, 99]
   const north = [0, 0, 0, 0, 0, 4, 0, 0, 0]
