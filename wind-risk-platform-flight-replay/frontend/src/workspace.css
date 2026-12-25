@@ -116,7 +116,21 @@
   scrollbar-color: #4b899e transparent;
   scrollbar-gutter: stable;
 }
+.workspace .region-body:where(:not(.region-body--top)) {
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  gap: clamp(8px, 1.25dvh, 12px);
+  padding-block: 12px;
+}
+.workspace .panel .region-body:where(:not(.region-body--top)) > * { flex-shrink: 0; margin-block: 0; }
+.workspace .region-body:where(:not(.region-body--top)) > [id^="control-actions-"]:empty { display: none; }
 .workspace .region-body:focus-visible { outline: 1px solid #76d5e38c; outline-offset: -1px; }
+.workspace .control-tab-panel > :is(.wind-data-section, .region-location, .route-planning-section, .route-departure-section) > .region-body {
+  --form-row-gap: clamp(10px, 1.5dvh, 16px);
+  justify-content: space-between;
+  gap: var(--form-row-gap);
+}
 .settings-content > section { padding: 0 var(--section-inset) 6px; margin: 0 0 20px; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
 .workspace .panel :is(.panel-content, .control-tab-panel) > section > :is(h2, .section-heading),
 .settings-content > section > h2 {
@@ -170,7 +184,8 @@
 .region-caption-row .text-button { min-height: 24px; padding: 2px 4px; }
 .workspace .workspace-panel .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .workspace .panel section .grid-2 > label { margin: 0; }
-.workspace .control-tab-panel .region-body > p:not(.subtle):not(.empty-inline), .workspace .recommendation-results > p { font-size: 13px; color: var(--ui-label); line-height: 1.65; margin: 8px 0; overflow-wrap: anywhere; }
+.workspace .control-tab-panel .region-body > p:not(.subtle):not(.empty-inline), .workspace .recommendation-results > p { font-size: 13px; color: var(--ui-label); line-height: 1.65; overflow-wrap: anywhere; }
+.workspace .control-tab-panel .region-body--top > p:not(.subtle):not(.empty-inline), .workspace .recommendation-results > p { margin: 8px 0; }
 .workspace label { min-width: 0; color: var(--ui-label); font-size: 13px; font-weight: 500; line-height: 1.5; gap: 6px; margin: 10px 0; }
 .workspace input:not([type=checkbox]):not([type=range]), .workspace select { min-height: 38px; width: 100%; min-width: 0; font-size: 14px; color: var(--ui-value); padding: 7px 9px; background: #0b2638; border: 1px solid #46738b; border-radius: 3px; box-shadow: inset 0 1px 3px #020d1733; color-scheme: dark; }
 .workspace input::placeholder { color: #7997aa; opacity: 1; }
@@ -202,9 +217,7 @@
 .workspace .section-heading > .text-button { min-height: 24px; padding: 2px 4px; flex-shrink: 0; white-space: nowrap; }
 .workspace .input-group { gap: 6px; }
 .workspace .input-group button { width: 62px; flex-shrink: 0; }
-.route-endpoints { position: relative; }
-.route-endpoints::before { content: ''; position: absolute; left: 4px; top: 20px; bottom: 44px; border-left: 1px dashed #86c1ce45; }
-.workspace .route-endpoint { position: relative; padding-left: 20px; }
+.workspace .route-planning-section .route-endpoint { position: relative; padding-left: 20px; }
 .route-endpoint::before { content: ''; position: absolute; left: 0; top: 6px; width: 9px; height: 9px; border: 2px solid #8de4d8; border-radius: 50%; background: #11293c; box-shadow: 0 0 8px #78e5cf26; }
 .route-endpoint.is-end::before { border-color: #e1c59b; border-radius: 2px; box-shadow: 0 0 8px #e1c59b17; }
 .workspace .pick-endpoint[aria-pressed="true"] {
@@ -223,8 +236,44 @@
 .layer-toggle-track::after { content: ''; position: absolute; width: 11px; height: 11px; left: 2px; top: 2px; border-radius: 50%; background: #c9d7dc; }
 .layer-toggle[aria-checked="true"] .layer-toggle-track { background: var(--accent); border-color: var(--accent); }
 .layer-toggle[aria-checked="true"] .layer-toggle-track::after { left: 15px; background: #143b32; }
-.workspace .region-location .grid-3 { grid-template-columns: minmax(0, 1fr); gap: 0; }
-.workspace .region-location label { grid-template-columns: 64px minmax(0, 1fr); align-items: center; margin: 8px 0; }
+.workspace .wind-layer-options { display: grid; gap: 7px; }
+.workspace .wind-layer-options > :is(.field-label, .segmented-control, .layer-toggle) { margin-block: 0; }
+.workspace .region-location .grid-3 {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--form-row-gap);
+  padding-inline-start: 14px;
+  background: linear-gradient(#79cfdd63, #79cfdd30) 3px center / 1px calc(100% - 38px) no-repeat;
+}
+.workspace .region-location label { position: relative; grid-template-columns: 64px minmax(0, 1fr); align-items: center; margin: 0; }
+.workspace .region-location label::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: -14px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 7px;
+  height: 7px;
+  border: 1px solid #8edbdc;
+  border-radius: 50%;
+  background: #133a51;
+  pointer-events: none;
+}
+.region-note {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 11px;
+  border-inline-start: 2px solid #58b3bf;
+  background: linear-gradient(105deg, #27677852, #173e5470 70%, transparent);
+}
+.region-note > .workspace-icon { color: #a6ebe6; }
+.region-note-copy { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.region-note-copy strong { color: #e4f9fa; font-size: 13px; font-weight: 700; }
+.region-note-copy span { color: #afcbd6; font-size: 12px; line-height: 1.5; }
+.workspace .route-departure-section .planning-actions { margin-block-start: 0; }
 .workspace .history-search, .glass-dialog .history-search { margin-bottom: 10px; min-height: 38px; border: 1px solid #83b2d536; border-radius: 5px; padding: 8px; color: #fff; background: #081525; width: 100%; font-size: 13px; }
 .workspace .route-list { max-height: 240px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: #577083 transparent; }
 .workspace .saved-route { display: block; padding: 12px 2px 8px; margin: 0; border: 0; border-bottom: 1px solid #74adbf27; background: transparent; border-radius: 0; }
@@ -288,7 +337,6 @@
 .core-metric:nth-child(-n+2) > .metric-icon { color: #99e6da; }
 .workspace .chart { height: 206px; margin-top: 2px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .workspace .shear-chart { height: 210px; }
-.workspace .panel .decision-overview .recommendation-results { margin-bottom: 12px; }
 .workspace .panel .decision-overview .departure-windows { margin-top: 16px; }
 .route-analysis .shear-chart-section, .route-analysis .analysis-details { margin-top: 14px; }
 .route-analysis .analysis-details { margin-bottom: 0; }

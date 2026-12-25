@@ -436,7 +436,7 @@ onBeforeUnmount(() => {
       </section>
       <section class="route-analysis">
         <h2><WorkspaceIcon class="section-title-icon" name="wind-analysis" />航线风场分析</h2>
-        <div class="region-body" role="region" aria-label="航线风场分析" tabindex="0">
+        <div class="region-body region-body--top" role="region" aria-label="航线风场分析" tabindex="0">
           <template v-if="hasRoute">
             <div class="wind-chart-section"><div class="region-caption">航线风速与顺逆风</div>
               <p v-if="chartLoading" role="status">正在加载曲线…</p>

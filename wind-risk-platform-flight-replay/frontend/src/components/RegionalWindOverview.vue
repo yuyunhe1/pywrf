@@ -45,7 +45,7 @@ const formatShare = value => {
     <div class="panel-content">
       <section class="regional-wind" aria-label="所选区域风况">
         <h2><WorkspaceIcon class="section-title-icon" name="weather" />区域风况</h2>
-        <div class="region-body" role="region" aria-label="区域风况" tabindex="0">
+        <div class="region-body regional-wind-body" role="region" aria-label="区域风况" tabindex="0">
           <header class="regional-wind-header">
             <div class="regional-wind-heading-copy">
               <h3>{{ area.label }}</h3>
@@ -88,6 +88,14 @@ const formatShare = value => {
               <WorkspaceIcon class="metric-icon" name="coverage" />
             </div>
           </dl>
+          <div v-if="summary.status === 'ready'" class="region-note">
+            <WorkspaceIcon name="coverage" />
+            <div class="region-note-copy">
+              <strong>{{ summary.coverageIncomplete ? '部分覆盖' : '完整覆盖' }}</strong>
+              <span v-if="summary.coverageIncomplete">当前区域部分无数据，指标仅根据有效格点计算。</span>
+              <span v-else>{{ summary.validCount.toLocaleString('zh-CN') }} 个有效格点参与区域统计。</span>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -133,14 +141,21 @@ const formatShare = value => {
 .regional-wind-meta { display: flex; flex-direction: column; gap: 3px; margin: 6px 0 0; color: #9fbfce; font-size: 12px; line-height: 1.6; font-variant-numeric: tabular-nums; }
 .regional-wind-meta time { color: #d5eaf3; }
 .regional-wind-status { margin: 11px 0; color: var(--text-muted); line-height: 1.65; font-size: 14px; }
-.regional-wind-metrics { margin: 12px 0 0; }
+.regional-wind-metrics {
+  flex: 1 0 auto;
+  align-content: space-between;
+  row-gap: 15px;
+  padding-block: 14px;
+  margin: 0;
+  background: linear-gradient(120deg, #24607180, #20435b80);
+}
 .regional-wind-metrics dt { color: #bcd8e3; font-size: 12px; line-height: 1.35; font-weight: 500; }
 .regional-wind-metrics dd { margin: 0; }
 .regional-wind-metrics .metric-icon { top: 21px; bottom: auto; }
 .regional-wind-metrics small { font-size: 11px; }
 .regional-wind-metrics .regional-wind-limit { margin-left: 0; }
-.regional-wind-bands { display: grid; gap: 12px; margin: 0; padding: 4px 8px; list-style: none; font-size: 13px; color: #bcd4df; }
-.regional-wind-bands li { display: grid; grid-template-columns: 52px minmax(0, 1fr) 52px; align-items: center; gap: 8px; }
+.regional-wind-bands { display: grid; flex: 1 0 auto; align-content: space-between; gap: 10px; margin: 0; padding: 4px 8px; list-style: none; font-size: 13px; color: #bcd4df; }
+.regional-wind-bands li { display: grid; grid-template-columns: 52px minmax(0, 1fr) 52px; align-items: center; gap: 8px; min-height: 24px; }
 .regional-wind-bands li > span:last-child { text-align: right; font-variant-numeric: tabular-nums; color: #e9fbff; font-weight: 650; }
 .regional-wind-track { height: 8px; overflow: hidden; border-radius: 2px; background: #071f31; }
 .regional-wind-track i { display: block; height: 100%; border-radius: inherit; }

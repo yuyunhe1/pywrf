@@ -4,6 +4,7 @@ import WorkspaceIcon from './WorkspaceIcon.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { exportForRoute, routeDistanceKm } from '../utils/routeRecords'
 import { savedRouteFromExport } from '../utils/customRouteDrawing'
+import { fromBeijingInput } from '../utils/flightReplay'
 import {
   deleteExportedRoute,
   getExportedRouteUrl,
@@ -30,9 +31,9 @@ const aircraftModels = [
 ]
 
 const planningStrategies = [
-  { value: 'distance_priority', label: '路程优先' },
-  { value: 'balanced', label: '均衡避险' },
-  { value: 'wind_avoidance', label: '避风优先' },
+  { value: 'distance_priority', label: '路程优先', hint: '在飞行约束内优先缩短航程。' },
+  { value: 'balanced', label: '均衡避险', hint: '综合考虑航程和沿途风况。' },
+  { value: 'wind_avoidance', label: '避风优先', hint: '优先绕开风影响较大的区域。' },
 ]
 
 const props = defineProps({
@@ -47,6 +48,7 @@ const props = defineProps({
   areaSelection: { type: Object, required: true },
   areaPresets: { type: Object, required: true },
   loading: Boolean,
+  planningWeatherReady: Boolean,
   replayActive: Boolean,
   nativeLevel: { type: String, default: '' },
   picking: { type: String, default: '' },
@@ -126,6 +128,57 @@ watch(() => props.activeTab, async (id, previous) => {
 })
 const specifiedPlanning = computed(() => props.planner.planning && props.planningEntry !== 'recommended')
 const rangePlanning = computed(() => props.planner.planning && props.planningEntry === 'recommended')
+const waypointDraft = computed(() => {
+  const inputs = [props.planner.startText, props.planner.endText]
+  const points = inputs.map(text => {
+    const parts = (text || '').trim().split(',').map(part => part.trim())
+    const [longitude, latitude] = parts.map(Number)
+    return parts.length === 2 && parts.every(Boolean) && Math.abs(longitude) <= 180 && Math.abs(latitude) <= 90
+      ? [longitude, latitude] : null
+  })
+  const count = points.filter(Boolean).length
+  const distance = count === 2 ? routeDistanceKm(points) : null
+  const invalid = points.some((point, index) => !point && inputs[index]?.trim())
+  return { count, distance, invalid }
+})
+const waypointNote = computed(() => {
+  const { distance, invalid } = waypointDraft.value
+  if (invalid) return '请检查坐标，格式为“经度, 纬度”。'
+  if (distance === 0) return '起点与终点重合，请重新选点。'
+  if (distance !== null) return `起终点直线距离约 ${distance.toFixed(2)} km，实际航程以规划结果为准。`
+  return '可在地图上选点，也可直接输入经纬度。'
+})
+const planningNote = computed(() => {
+  if (props.loading) return { title: '正在加载风场', detail: '风场加载完成后可继续。' }
+  if (!waypointDraft.value.distance) return { title: '待完善航点', detail: '请在航线任务设置中填写有效且不同的起点和终点。' }
+  if (!props.planningWeatherReady) return { title: '待选择风场', detail: '请在风场预测可视化中选择有效时刻和高度。' }
+  if (props.planner.departureMode === 'scheduled') {
+    const departure = fromBeijingInput(props.planner.departureAt)
+    if (!departure || Date.parse(departure) < Math.floor(Date.now() / 60000) * 60000) {
+      return { title: '待确认起飞时间', detail: '请选择未来的起飞时刻，或切换为现在起飞。' }
+    }
+  }
+  const speed = Number(props.flightSettings.averageGroundSpeedMps)
+  if (props.planner.algorithm !== 'wrf_v3' && (!Number.isFinite(speed) || speed <= 0)) {
+    return { title: '待设置飞行参数', detail: '请在参数配置中填写大于 0 的平均对地速度。' }
+  }
+  const strategy = planningStrategies.find(item => item.value === props.planner.strategy)
+  return { title: '规划条件已填写', detail: strategy?.hint ?? '点击规划航线后计算航线与风险。' }
+})
+const areaTarget = computed(() => {
+  for (const kind of ['project', 'province', 'region']) {
+    const target = props.areaPresets[kind]?.find(item => item.value === props.areaSelection[kind])
+    if (target) return target
+  }
+  return null
+})
+const areaTargetCenter = computed(() => {
+  const target = areaTarget.value
+  const center = target?.center ?? target?.bounds?.[0].map((coordinate, index) => (coordinate + target.bounds[1][index]) / 2)
+  if (!center) return ''
+  const [latitude, longitude] = center
+  return `${longitude.toFixed(2)}°E · ${latitude.toFixed(2)}°N`
+})
 const handleAreaChange = (kind, value) => {
   emit('focus-area', { kind, value })
 }
@@ -469,17 +522,19 @@ defineExpose({ refreshJsonDialog })
             <template v-if="options.remote_sync?.running">正在同步最新 WRF 风场，完成后自动更新。</template>
             <template v-else-if="options.remote_sync?.last_error">同步暂未成功，将自动重试。</template>
           </div>
-          <div id="wind-layer-label" class="field-label">风场图层</div>
-          <div class="segmented-control" role="group" aria-labelledby="wind-layer-label">
-            <button type="button" :class="{ active: layers.velocity }"
-              @click="layers.velocity = true; layers.heatmap = false">风向粒子流</button>
-            <button type="button" :class="{ active: layers.heatmap }"
-              @click="layers.heatmap = true; layers.velocity = false">风速热力图</button>
+          <div class="wind-layer-options">
+            <div id="wind-layer-label" class="field-label">风场图层</div>
+            <div class="segmented-control" role="group" aria-labelledby="wind-layer-label">
+              <button type="button" :class="{ active: layers.velocity }"
+                @click="layers.velocity = true; layers.heatmap = false">风向粒子流</button>
+              <button type="button" :class="{ active: layers.heatmap }"
+                @click="layers.heatmap = true; layers.velocity = false">风速热力图</button>
+            </div>
+            <button v-if="layers.heatmap" type="button" class="layer-toggle" role="switch"
+              :aria-checked="layers.mutation" @click="layers.mutation = !layers.mutation">
+              <span>水平风切变区域高亮</span><span class="layer-toggle-track" aria-hidden="true"></span>
+            </button>
           </div>
-          <button v-if="layers.heatmap" type="button" class="layer-toggle" role="switch"
-            :aria-checked="layers.mutation" @click="layers.mutation = !layers.mutation">
-            <span>水平风切变区域高亮</span><span class="layer-toggle-track" aria-hidden="true"></span>
-          </button>
           <button class="primary wind-load-button"
             :disabled="loading || !selection.source || !selection.level || !selection.validTime || !options.valid_times.length"
             @click="$emit('reload')">{{ loading ? '加载中...' : '加载风场' }}</button>
@@ -516,6 +571,13 @@ defineExpose({ refreshJsonDialog })
               </el-select>
             </label>
           </div>
+          <div class="region-note" role="status">
+            <WorkspaceIcon name="location" />
+            <div class="region-note-copy">
+              <strong>{{ areaTarget?.label ?? '地图定位' }}</strong>
+              <span>{{ areaTargetCenter ? `预设中心 ${areaTargetCenter}` : '选择片区、省份或项目，地图会跳转到对应位置。' }}</span>
+            </div>
+          </div>
           <div id="control-actions-weather"></div>
         </div>
       </section>
@@ -525,13 +587,18 @@ defineExpose({ refreshJsonDialog })
         <div class="section-heading"><h2><WorkspaceIcon class="section-title-icon" name="planning" />航线任务设置</h2><button class="text-button danger-text" @click="$emit('clear-route')">清除航线</button></div>
         <div class="region-body" role="region" aria-label="航线任务设置" tabindex="0">
           <label>航线名称<input v-model="planner.name" type="text" maxlength="120" placeholder="请输入航线名称" /></label>
-          <div class="route-endpoints">
           <label class="route-endpoint is-start">起点<div class="input-group"><input v-model="planner.startText" type="text" placeholder="经度, 纬度" />
             <button type="button" class="secondary pick-endpoint" :aria-pressed="picking === 'start'"
               @click="$emit('pick-start')">{{ picking === 'start' ? '选点中' : '选起点' }}</button></div></label>
           <label class="route-endpoint is-end">终点<div class="input-group"><input v-model="planner.endText" type="text" placeholder="经度, 纬度" />
             <button type="button" class="secondary pick-endpoint" :aria-pressed="picking === 'end'"
               @click="$emit('pick-end')">{{ picking === 'end' ? '选点中' : '选终点' }}</button></div></label>
+          <div class="region-note">
+            <WorkspaceIcon name="route-distance" />
+            <div class="region-note-copy">
+              <strong>航点准备 · {{ waypointDraft.count }}/2</strong>
+              <span>{{ waypointNote }}</span>
+            </div>
           </div>
         </div>
       </section>
@@ -549,6 +616,13 @@ defineExpose({ refreshJsonDialog })
           <label>规划策略<el-select v-model="planner.strategy" class="glass-select" popper-class="glass-select-popper">
             <el-option v-for="item in planningStrategies" :key="item.value" :label="item.label" :value="item.value" />
           </el-select></label>
+          <div v-if="!specifiedPlanning" class="region-note">
+            <WorkspaceIcon name="flight-time" />
+            <div class="region-note-copy">
+              <strong>{{ planningNote.title }}</strong>
+              <span>{{ planningNote.detail }}</span>
+            </div>
+          </div>
           <button v-if="!specifiedPlanning" class="primary" :disabled="loading || savingRoute || !planner.startText || !planner.endText" @click="$emit('plan-route', {forceReplan:Boolean(planningStatus?.cache_hit)})">{{ planningStatus?.cache_hit ? '重新优化航线' : '规划航线' }}</button>
           <button v-else class="secondary" :disabled="planningStatus?.stopping" @click="$emit('cancel-plan')">{{ planningStatus?.stopping ? '正在停止规划…' : '停止当前规划' }}</button>
           <div id="control-actions-specified"></div>
@@ -559,13 +633,13 @@ defineExpose({ refreshJsonDialog })
       <div v-show="activeTab === 'recommended'" id="control-tabpanel-recommended" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-recommended" tabindex="0">
       <section class="route-recommendation-drawing">
         <h2><WorkspaceIcon class="section-title-icon" name="route-distance" />航线设置</h2>
-        <div class="region-body" role="region" aria-label="航线设置" tabindex="0">
+        <div class="region-body region-body--top" role="region" aria-label="航线设置" tabindex="0">
           <button class="primary" :disabled="drawingSaving || drawingActive" @click="$emit('draw-custom-route')">自定义绘制航线</button>
         </div>
       </section>
       <section class="route-recommendation-section">
         <h2><WorkspaceIcon class="section-title-icon" name="recommended" />起飞推荐</h2>
-        <div class="region-body" role="region" aria-label="起飞推荐" tabindex="0">
+        <div class="region-body region-body--top" role="region" aria-label="起飞推荐" tabindex="0">
           <template v-if="recommendationRange.requiredWaypoints.length && !drawingActive">
             <p>{{ recommendationRange.name }} · {{ recommendationRange.requiredWaypoints.length }} 个必经航点</p>
             <button v-if="!rangePlanning" class="primary" :disabled="savingRoute" @click="$emit('recommend-range')">选择时间段并重新推荐</button>
@@ -591,13 +665,13 @@ defineExpose({ refreshJsonDialog })
       <div v-show="activeTab === 'history'" id="control-tabpanel-history" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-history" tabindex="0">
       <section class="route-history-search">
         <div class="section-heading"><h2><WorkspaceIcon class="section-title-icon" name="route-search" />航线查询</h2><button class="text-button" @click="openJsonDialog">更多...</button></div>
-        <div class="region-body" role="region" aria-label="航线查询" tabindex="0">
+        <div class="region-body region-body--top" role="region" aria-label="航线查询" tabindex="0">
           <input v-model="historySearch" type="search" class="history-search" aria-label="搜索历史航线" placeholder="搜索航线名称" />
         </div>
       </section>
       <section class="route-history-section">
         <div class="section-heading"><h2><WorkspaceIcon class="section-title-icon" name="history" />历史航线</h2><span class="section-heading-meta">{{ savedRoutes.length }} 条</span></div>
-        <div class="region-body" role="region" aria-label="历史航线" tabindex="0">
+        <div class="region-body region-body--top" role="region" aria-label="历史航线" tabindex="0">
           <div class="route-list">
             <p v-if="!savedRoutes.length" class="empty-inline">暂无保存的航线</p>
             <p v-else-if="!filteredRoutes.length" class="empty-inline">未找到匹配航线</p>
