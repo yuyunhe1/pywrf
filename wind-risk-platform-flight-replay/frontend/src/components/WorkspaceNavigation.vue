@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import FlightReferences from './FlightReferences.vue'
 import WorkspaceIcon from './WorkspaceIcon.vue'
 
 defineProps({ active: String, saving: Boolean, settingsOpen: Boolean, signingOut: Boolean })
@@ -56,6 +57,7 @@ function navigate(event, index) {
         aria-haspopup="dialog" :aria-expanded="settingsOpen" :disabled="saving" @click="emit('settings')">
         <WorkspaceIcon name="settings" />
       </button>
+      <FlightReferences />
       <button type="button" class="workspace-tool workspace-logout" aria-label="退出登录" title="退出登录"
         :disabled="signingOut || saving" @click="emit('sign-out')">
         <WorkspaceIcon name="logout" /><span>{{ signingOut ? '退出中' : '退出' }}</span>

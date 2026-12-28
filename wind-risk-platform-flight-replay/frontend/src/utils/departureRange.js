@@ -1,6 +1,6 @@
 import { fromBeijingInput } from './flightReplay.js'
 
-export const RANGE_SELECTION_MODEL = 'PEAK_WIND_BAND_DISTANCE_V1'
+export const RANGE_SELECTION_MODEL = 'MIN_PEAK_SHORT_ALTERNATIVES_V2'
 export function departureRangeBounds(settings, now = Date.now()) {
   const from = fromBeijingInput(settings.departureStartAt), to = fromBeijingInput(settings.departureEndAt)
   if (!from || !to) throw Error('请填写有效的起飞时间段开始和结束时间。')

@@ -1,4 +1,4 @@
-"""Cheap, display-only estimate of the time to a first verified route."""
+"""Lightweight estimate of the time to a first verified route."""
 import math
 
 from .grid_coverage import point_cells
@@ -8,7 +8,7 @@ from .wrf_timeline import bracket
 
 def search_seconds(distance_km, flight_seconds, source, *, peak=0., blocked=0.,
                    endpoint=0., nearby=0., mean=0.):
-    # Conservative UI envelope, not a solver cutoff. See SPECIFIED_PROGRESS.md.
+    # See SPECIFIED_PROGRESS.md for the original estimate calibration.
     # Normalize by both geography and ten-minute legs, including custom speeds.
     span = distance_km / (30 if source == 'gfs' else 6)
     legs = min(120., (flight_seconds / 600 + span) / 2)
@@ -91,6 +91,17 @@ def _estimate_at(weather, departure, flight_seconds, distance_km, probes):
             near.append((sum(s >= 1 for s in patch) + (line[-1] >= 1)) / (len(patch) + 1))
     if not all(math.isfinite(k) for k in line):
         return None
-    return search_seconds(distance_km, flight_seconds, req.source, peak=max(line),
-                          blocked=sum(k >= 1 for k in line) / len(line), mean=sum(line) / len(line),
-                          endpoint=max(line[0], line[-1]), nearby=max(near))
+    blocked = sum(ratio >= 1 for ratio in line) / len(line)
+    nearby = max(near)
+    estimate = search_seconds(distance_km, flight_seconds, req.source, peak=max(line),
+                              blocked=blocked, mean=sum(line) / len(line),
+                              endpoint=max(line[0], line[-1]), nearby=nearby)
+    if getattr(req, 'mode', None) != 'specified_time':
+        return estimate
+
+    # Gradually allow for detours as more of the timed transect nears the
+    # hard limit. Endpoint barriers and longer flights need extra allowance.
+    near_limit = sum(min(1., max(0., (ratio - .8) / .2)) for ratio in line) / len(line)
+    wind_margin = 5. * near_limit + 6. * blocked + 4. * nearby
+    duration_factor = 1. + min(.5, flight_seconds / 7200)
+    return round(min(90., estimate + wind_margin * duration_factor), 2)

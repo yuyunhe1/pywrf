@@ -131,6 +131,27 @@
   justify-content: space-between;
   gap: var(--form-row-gap);
 }
+#control-tabpanel-weather { grid-template-rows: minmax(160px, 1.15fr) minmax(224px, .85fr); }
+.workspace .control-tab-panel > .region-location > .region-body { --form-row-gap: 7px; justify-content: safe center; }
+.wind-resolution { display: grid; gap: 3px; container-type: inline-size; }
+.wind-resolution > div { display: grid; grid-template-columns: 6.1em 4.2em 1fr; align-items: center; gap: 4px; padding: 4px 6px; border-left: 2px solid transparent; border-radius: 3px; color: #b7cdda; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.wind-resolution > .selected { border-color: #76dcd4; background: #20485999; color: #e5f9fc; }
+.wind-resolution .selected strong { color: #97ede1; }
+.wind-resolution > div span:last-child { text-align: right; }
+@container (width < 248px) { .wind-resolution > div { padding-inline: 3px; gap: 2px; grid-template-columns: 5.8em 3.8em 1fr; } }
+.workspace .region-location-actions { flex: none; padding: 0 calc(var(--section-inset) + 6px) 0 var(--section-inset); }
+.workspace .region-location-actions .wind-load-button { margin: 0; }
+.workspace .region-location .region-location-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  color: #b5d6e4;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.workspace .region-location .region-location-summary button { width: auto; min-height: 28px; margin: 0; padding: 1px 5px; }
 .settings-content > section { padding: 0 var(--section-inset) 6px; margin: 0 0 20px; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
 .workspace .panel :is(.panel-content, .control-tab-panel) > section > :is(h2, .section-heading),
 .settings-content > section > h2 {
@@ -364,6 +385,13 @@
 .compact-workspace .wind-legend-position:has(.wind-budget-dock) { bottom: max(20px, env(safe-area-inset-bottom, 0px)); }
 .wind-heat-legend { position: relative; width: 180px; padding: 9px; pointer-events: auto; color: #e1f3f7; background: linear-gradient(135deg, #193a4ff5, #0b2035fa 70%); border: 1px solid #a2d5d65c; border-radius: 4px 12px 4px 4px; box-shadow: 0 5px 20px #010b174d, inset 0 1px #dcfff012; }
 .wind-legend-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+.workspace .legend-toggle { display: inline-flex; align-items: center; justify-content: space-between; flex: 1; gap: 5px; padding: 0 3px; margin: 0; min-height: 28px; color: #e1f3f7; background: transparent; border: 0; box-shadow: none; letter-spacing: 0; }
+.workspace .legend-toggle:hover { background: #345569; color: #a8fff2; }
+.legend-toggle svg { color: #8ae3dd; flex: none; }
+.wind-heat-legend.collapsed { padding: 3px 6px; width: auto; }
+.collapsed .wind-legend-heading { margin: 0; }
+.collapsed .legend-toggle svg { transform: rotate(180deg); }
+.legend-toggle .filter-count { background: #8ae3dd; color: #10313f; border-radius: 12px; padding: 1px 5px; font-size: 12px; }
 .wind-legend-heading strong { font-size: 14px; font-weight: 750; }
 .wind-legend-heading strong span { font-size: 12px; color: var(--text-muted); margin-left: 4px; }
 .workspace .legend-reset { width: auto; pointer-events: auto; min-height: 26px; padding: 3px 6px; margin: 0; font-size: 12px; color: #c1f4e5; background: #203a42; border: 1px solid #5b817f; }
@@ -511,6 +539,9 @@
   .workspace:has(.wind-source-legend) .map-dock.beside-wind-legend:not(.replay-dock) { bottom: 260px; }
 }
 .workspace .map-dock.replay-dock { left: var(--replay-left, 0px); right: auto; margin: 0; transform: none; width: var(--replay-width, min(560px, calc(100vw - 24px))); bottom: var(--replay-bottom, 12px); max-height: var(--replay-max-height, calc(100vh - 180px)); }
+@media (max-width: 600px) {
+  .workspace:has(.wind-heat-legend.collapsed) .map-dock.beside-wind-legend:not(.replay-dock) { bottom: 60px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .replay-panel-enter-active, .replay-panel-leave-active, .workspace-navigation button, .workspace-tab-signal, .region-fold svg { transition: none; }
 }

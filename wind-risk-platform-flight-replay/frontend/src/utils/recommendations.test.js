@@ -71,6 +71,37 @@ test('an awaiting job keeps its owner polling and never submits a decision autom
   assert.ok(released)
 })
 
+test('specified polling wakes at both server deadlines and defers the future decision to the owner', async () => {
+  const delays = []
+  const states = [
+    { status:'running', first_search_summary:{status:'searching', estimated_budget_seconds:15, search_elapsed_seconds:14.75} },
+    { status:'running', first_search_summary:{status:'deep_search', deep_search_remaining_seconds:.125} },
+    { status:AWAITING_FUTURE_CONFIRMATION, workflow_revision:2, workflow:offer('clock').workflow },
+    { status:'completed', workflow_revision:3, workflow:{stage:'future_declined'} },
+  ]
+  await pollRecommendationJob({
+    create: async () => ({job_id:'clock', workflow_revision:1, workflow:{stage:'specified_search'}, ...states.shift()}),
+    get: async () => states.shift(), wait:async ms=>delays.push(ms), intervalMs:750,
+  })
+  assert.deepEqual(delays, [290, 165, 750])
+})
+
+test('the future search prompt distinguishes wind search limits from other outcomes', () => {
+  let current
+  const choices = createFutureSearchConsent({ onChange: value => { current = value } })
+  choices.update(offer('deadline', 'first_solution_deadline'))
+  assert.equal(current.windLimited, true)
+  assert.equal(current.choice, null)
+  choices.update(offer('deep-deadline', 'deep_search_deadline'))
+  assert.equal(current.windLimited, true)
+  choices.update(offer('wind', 'origin_wind_limit'))
+  assert.equal(current.windLimited, true)
+  for (const reason of ['data_insufficient', 'resource_limit', 'arrival_labels']) {
+    choices.update(offer(reason, reason))
+    assert.equal(current.windLimited, false)
+  }
+})
+
 test('a failed confirmation can be retried, and duplicate clicks or stale responses cannot change another offer', async () => {
   const requests = []
   let current

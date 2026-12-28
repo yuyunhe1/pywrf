@@ -15,6 +15,8 @@ $env:PLATFORM_FORWARD_PORT = if ($Trial) {'18085'} else {'18081'}
 $env:PLATFORM_SERVER_URL = "http://127.0.0.1:$env:PLATFORM_FORWARD_PORT"
 $env:PLATFORM_LOCAL_URL = "http://127.0.0.1:$localPort"
 $env:PLATFORM_MANAGE_SSH = '1'
+if (!$Trial -and !$env:FORECAST_CACHE_CLEANUP) { $env:FORECAST_CACHE_CLEANUP='1' }
+if (!$Trial -and !$env:FORECAST_DISK_RESERVE_GIB) { $env:FORECAST_DISK_RESERVE_GIB='10' }
 if (!$Trial) {$env:PLATFORM_GFS_MIRROR=Join-Path $state 'gfs-hourly-mirror'}
 elseif (Test-Path Env:PLATFORM_GFS_MIRROR) {Remove-Item Env:PLATFORM_GFS_MIRROR}
 $flag = Join-Path $state 'force-local'

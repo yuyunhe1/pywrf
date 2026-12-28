@@ -204,14 +204,24 @@ def _stream_process_output(process: subprocess.Popen[str], log_file: Any) -> tup
 
 
 def _run(command: list[str], log_path: Path) -> None:
+    from .forecast_retention import _enabled, server_enabled
+    from .forecast_store import check_cache_space
+    from contextlib import nullcontext
+    from .server_retention import download_lock
     env = os.environ.copy()
+    managed = _enabled() or server_enabled()
+    if managed:
+        env['PLATFORM_GFS_RETENTION_MANAGED'] = '1'
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUNBUFFERED", "1")
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         output_dir().mkdir(parents=True, exist_ok=True)
+        if managed:
+            check_cache_space(256*1024**2, output_dir())
         print(f"[GFS] 后台下载已启动，日志：{log_path}", flush=True)
-        with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
+        guard = download_lock() if server_enabled() else nullcontext()
+        with guard, log_path.open("w", encoding="utf-8", errors="replace") as log_file:
             log_file.write("$ " + " ".join(command) + "\n")
             log_file.flush()
             process = subprocess.Popen(

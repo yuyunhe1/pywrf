@@ -1,7 +1,7 @@
 import { computed, shallowRef, watch } from 'vue'
 import { getTimes, getWindField } from '../api.js'
 import { GFS_CHECK_INTERVAL_MS } from './gfsUpdates.js'
-import { gfsBackgroundSelection } from './wrfWindBackground.js'
+import { gfsBackgroundSelection, isGfsBackgroundFrame } from './wrfWindBackground.js'
 
 export function useWrfWindBackground(target, { requestTimes = getTimes, requestFrame = getWindField } = {}) {
   const state = shallowRef(null)
@@ -23,29 +23,54 @@ export function useWrfWindBackground(target, { requestTimes = getTimes, requestF
         refreshAt = Date.now() + GFS_CHECK_INTERVAL_MS
       }
     }
-    const loadFrame = (selection) => selection
-      ? requestFrame(selection, requested.bbox, { signal, background: true }) : null
+    const loadFrame = async selection => {
+      if (!selection || signal.aborted) return null
+      const fields = await requestFrame(selection, requested.bbox, { signal, background: true })
+      return isGfsBackgroundFrame(fields, selection, requested) ? fields : null
+    }
+
+    const unavailableForecast = error => {
+      const status = error.response?.status
+      const detail = error.response?.data?.detail
+      return [400, 404, 409, 410].includes(status)
+        || (status === 503 && /找不到 cycle=/.test(detail?.message || ''))
+    }
+    const loadCurrentRevision = async options => {
+      const selection = gfsBackgroundSelection(catalogue, requested, options)
+      try {
+        return await loadFrame(selection)
+      } catch (error) {
+        if (signal.aborted || error.response?.status !== 409) throw error
+        await loadCatalogue()
+        if (signal.aborted) return null
+        const renewed = gfsBackgroundSelection(catalogue, requested, options)
+        if (renewed?.mapRevision !== selection?.mapRevision) return loadFrame(renewed)
+        throw error
+      }
+    }
+    const loadCustomBackground = async () => {
+      try {
+        const fields = await loadCurrentRevision({ forcing: true })
+        if (fields || signal.aborted) return fields
+      } catch (error) {
+        if (signal.aborted) return null
+        if (!unavailableForecast(error)) throw error
+      }
+      const forcing = gfsBackgroundSelection(catalogue, requested, { forcing: true })
+      const alternative = gfsBackgroundSelection(catalogue, requested)
+      return alternative && alternative.cycle !== forcing?.cycle ? loadFrame(alternative) : null
+    }
 
     const load = async () => {
       try {
         if (Date.now() >= refreshAt) await loadCatalogue()
         if (signal.aborted) return
-        const selection = gfsBackgroundSelection(catalogue, requested)
-        let fields
-        try {
-          fields = await loadFrame(selection)
-        } catch (error) {
-          if (signal.aborted || error.response?.status !== 409) throw error
-          await loadCatalogue()
-          const updated = gfsBackgroundSelection(catalogue, requested)
-          if (signal.aborted) return
-          if (updated?.mapRevision !== selection.mapRevision) fields = await loadFrame(updated)
-        }
+        const fields = requested.forcingCycle ? await loadCustomBackground() : await loadCurrentRevision()
         if (signal.aborted) return
         const meta = fields?.wind.metadata
-        const exact = meta?.source_type === 'gfs' && meta.level === requested.level && Date.parse(meta.valid_time) === requested.hour
-        if (exact && meta.frame_id === state.value?.fields?.wind.metadata.frame_id) return
-        state.value = { key, fields: exact ? fields : null }
+        const displayed = state.value?.fields?.wind.metadata
+        if (meta?.frame_id && meta.frame_id === displayed?.frame_id && meta.forecast_revision === displayed.forecast_revision) return
+        state.value = { key, fields: fields || null }
       } catch {
         if (!signal.aborted) state.value = { key, fields: null }
       } finally {

@@ -117,7 +117,7 @@ def deploy(args):
                     if file.is_file() and file.suffix in (".json",".waypoints"):
                         transfer(sftp,client,file,shared+"/exports/"+file.name)
             transfer(sftp,client,dbpath,shared+"/routes.sqlite3")
-        env=dict(PLATFORM_NODE_ROLE="server",PLATFORM_CLUSTER=channel,PLATFORM_NODE_TOKEN=secret.read_text().strip(),
+        env=dict(PLATFORM_NODE_ROLE="server",PLATFORM_CLUSTER=channel,PLATFORM_SERVER_RETENTION="0" if args.trial else "1",PLATFORM_NODE_TOKEN=secret.read_text().strip(),
                  ROUTE_DB_PATH="/state/routes.sqlite3", ROUTE_EXPORT_DIR="/state/exports",MAP_TILE_CACHE_DIR="/tiles",
                  FORECAST_DERIVED_CACHE_DIR="/cache",FORECAST_DISK_RESERVE_GIB="100", WRF_CACHE_DIR="/wrf", WRF_NATIVE_10MIN_REQUIRED="1",
                  WRF_CACHE_AUTO_SYNC_INDEX="0",WRF_CACHE_SYNC_ON_STARTUP="0",WRF_V3_AUTO_SYNC="0",

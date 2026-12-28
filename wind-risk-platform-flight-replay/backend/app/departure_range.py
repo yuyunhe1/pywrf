@@ -38,11 +38,23 @@ def geometry_key(points):
     return hashlib.sha256(json.dumps(points, separators=(',', ':')).encode()).hexdigest()
 
 
-def range_score(plan):
+def short_route_score(plan):
     mean = plan['analysis'].get('mean_wind_speed')
     return (plan['distance_km'], plan['max_contact_wind_speed_mps'],
             mean if mean is not None and math.isfinite(mean) else math.inf,
             epoch(plan['departure_at']), geometry_key(plan['points']))
+
+
+def prioritize_lowest_peak(choices):
+    """Reserve slot one for the calmest flight; keep shorter alternatives in order.
+
+    The input is distance-ordered (or the previous winner and that same order).
+    Stable ties therefore favour the shorter flight, even after cards expire.
+    """
+    if choices:
+        index = min(range(len(choices)), key=lambda i: choices[i]['max_contact_wind_speed_mps'])
+        if index:
+            choices.insert(0, choices.pop(index))
 
 
 def spread_order(values):
@@ -121,6 +133,7 @@ class DepartureRangeWorkflow:
                 not preserves_waypoints(candidate['points'], self.request.required_waypoints)):
             return
         candidate = deepcopy(candidate)
+        candidate.update(objective_model=SELECTION_MODEL, objective_cost=peak)
         candidate['analysis'].update(max_wind_speed=peak, max_contact_wind_speed_mps=peak, peak_wind_model=PEAK_MODEL)
         candidate['flight_profile']['analysis'].update(candidate['analysis'])
         key = geometry_key(candidate['points'])
@@ -143,7 +156,9 @@ class DepartureRangeWorkflow:
             changed_reference = self.peak_reference != reference
             self.peak_reference = reference
             cap = reference + PEAK_TOLERANCE
-            eligible = sorted((v for v in values if v['max_contact_wind_speed_mps'] <= cap), key=range_score)
+            eligible = sorted((v for v in values if v['max_contact_wind_speed_mps'] <= cap), key=short_route_score)
+            # Reserve the winner before limiting the number of distinct routes.
+            prioritize_lowest_peak(eligible)
             best = eligible[0]
             # A new second or third geometry can be eligible even while the
             # winning route is unchanged. Freeze the same revision as the map.
@@ -172,13 +187,12 @@ class DepartureRangeWorkflow:
                     windows=windows, max_contact_wind_speed_mps=value['max_contact_wind_speed_mps'],
                     selection_revision=self.revision))
             self.best = {**deepcopy(best), 'mode': 'departure_range', 'selection_model': SELECTION_MODEL,
-                'objective_model': SELECTION_MODEL, 'objective_cost': best['distance_km'],
                 'peak_tolerance_mps': PEAK_TOLERANCE, 'min_verified_peak_mps': reference,
                 'peak_wind_limit_mps': cap, 'selection_revision': self.revision,
                 'recommended_departure_at': best['departure_at'], 'range_comparison_complete': final,
                 'departure_start_at': iso(self.start), 'departure_end_at': iso(self.end),
                 'departure_windows': cards[0]['windows'] if cards[0]['windows']['low_wind_certified'] else None,
-                'planning_message': '限定时间段比较结束，保留当前已确认的低风短航线' if final else '当前推荐已验收，继续比较限定时间段内的方案'}
+                'planning_message': '限定时间段比较结束，已推荐全程峰值风速最低的已验收航线' if final else '当前推荐已验收，继续比较限定时间段内的方案'}
             selection = dict(recommendations=cards, selection_revision=self.revision,
                 recommended_departure_expired=False,
                 recommended_departure_at=best['departure_at'], min_verified_peak_mps=reference,

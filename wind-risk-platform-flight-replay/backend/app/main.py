@@ -19,6 +19,7 @@ from .flight_replay import evaluate_flight
 from .wrf_timeline import get_dataset, wind_frame, wind_frame_arrays
 from . import wind_frames
 from . import wind_warmup
+from . import forecast_retention
 from .weather_revision import forecast_revision, planning_revision_check
 from .planning_http import job_response
 from .route_context import geometry_route
@@ -363,6 +364,11 @@ app = FastAPI(title="UAV Low-altitude Wind Risk API", version="0.1.0")
 if os.getenv("PLATFORM_NODE_TOKEN"):
     from .platform_node import router as node_router
     app.include_router(node_router)
+if os.getenv('PLATFORM_NODE_ROLE') != 'server' and (Path(__file__).resolve().parents[1] / 'gateway/downscale.py').is_file():
+    # The direct startup recipe targets :8001 even on a gateway-enabled PC.
+    # Its separate cache avoids competing with the :18080 gateway sweeper.
+    from gateway.downscale import router as downscale_router
+    app.include_router(downscale_router(Path(__file__).resolve().parents[3] / 'data/platform_gateway/standalone'))
 route_jobs = RouteJobManager(workers=max(1, _int_env("ROUTE_PLAN_WORKERS", 1)),
                              capacity=max(1, _int_env("ROUTE_PLAN_QUEUE_CAPACITY", 8)),
                              timeout_seconds=max(1, _int_env("ROUTE_PLAN_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)),
@@ -385,6 +391,8 @@ app.add_event_handler("shutdown", v3_native.stop_polling)
 app.add_event_handler("shutdown", v3_service.shutdown)
 app.add_event_handler('startup', wind_warmup.start)
 app.add_event_handler('shutdown', wind_warmup.shutdown)
+app.add_event_handler('startup', forecast_retention.start)
+app.add_event_handler('shutdown', forecast_retention.shutdown)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174", "http://127.0.0.1:5174"],
@@ -911,6 +919,7 @@ def health(source: str | None = None):
     """Return service health."""
     try:
         return {"status": "ok", **diagnostics(source), "resource_limits": resource_settings(),
+                "forecast_retention": forecast_retention.status(),
                 "wind_frame_cache": wind_frames.cache_stats(), "wind_warmup": wind_warmup.status()}
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

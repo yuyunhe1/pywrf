@@ -10,6 +10,8 @@ export const workflowLabel = stage => ({ preparing: '准备同批次风场', spe
   data_insufficient: '同批次风场数据不足',
   resource_limit: '资源受限，保留已确认方案', forecast_changed: '预报已更新，请重新推荐' }[stage])
 
+const futureSearchWindReasons = new Set(['origin_wind_limit', 'first_solution_deadline', 'deep_search_deadline'])
+
 export function createFutureSearchConsent({ submit, onChange, errorMessage, onDeclineFailure }) {
   let offer, answered
   const clear = () => {
@@ -28,6 +30,7 @@ export function createFutureSearchConsent({ submit, onChange, errorMessage, onDe
       if (!state.job_id || !confirmationId || confirmationId === offer?.confirmationId || confirmationId === answered || signal?.aborted) return
       offer = { jobId: state.job_id, confirmationId, signal, choice: null, error: '',
         departureAt: workflow.requested_departure_at,
+        windLimited: futureSearchWindReasons.has(workflow.requested_reason),
         reason: workflow.requested_reason_message || '当前风场下未找到可行航线。' }
       onChange({ ...offer })
     },
@@ -166,6 +169,12 @@ export async function pollRecommendationJob({ create, get, cancel, onCreated, si
       const remaining = state.comparison_remaining_seconds
       const comparing = result && Number.isFinite(remaining) && !state.server_reconnecting
       let next = delay
+      const search = state.first_search_summary
+      if (!result && !state.server_reconnecting && state.status === 'running' && workflow?.stage === 'specified_search') {
+        const left = search?.status === 'deep_search' ? search.deep_search_remaining_seconds
+          : search?.estimated_budget_seconds - search?.search_elapsed_seconds
+        if (left > 0) next = Math.min(next, Math.ceil(left * 1000) + 40)
+      }
       if (comparing && remaining > 0) next = Math.min(2000, remaining * 1000 + 80)
       else if (comparing && !checkedRelease) { checkedRelease = true; next = 150 }
       await wait(result && !initialPublished ? Math.min(intervalMs, Math.max(1, initialDisplayDelayMs - elapsed)) : next, signal)

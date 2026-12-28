@@ -20,7 +20,7 @@ from .planning_control import checkpoint, current_control, planning_scope, Plann
 from .planning_limits import DEFAULT_MAX_TEMPORAL_LABELS, integer_setting, memory_pressure
 from .route_refinement import RouteRefiner, clean_points
 from .route_service import EARTH_RADIUS_KM
-from .segmented_routing import CORRIDOR_COUNTERS, SegmentedPlanner, Forward, Backward, MODEL
+from .segmented_routing import CORRIDOR_COUNTERS, DEEP_COUNTERS, SegmentedPlanner, Forward, Backward, MODEL
 from .temporal_routing import TemporalSearchExhausted
 
 
@@ -131,7 +131,7 @@ class ParallelPlanner(SegmentedPlanner):
         for key in (f"{side}_expanded", f"{side}_labels"):
             self.stats[key] = stats[key]
         if side == "forward":
-            for key in (*CORRIDOR_COUNTERS, "window_hint_updates", "window_hint_pops", "window_hint_on_time_pops"):
+            for key in (*CORRIDOR_COUNTERS, *DEEP_COUNTERS, "window_hint_updates", "window_hint_pops", "window_hint_on_time_pops"):
                 self.stats[key] = stats.get(key, 0)
         self.stats[f"{side}_expanded_bbox"] = stats[f"{side}_expanded_bbox"]
         self.stats["max_forward_segment_seconds"] = max(self.stats["max_forward_segment_seconds"], stats["max_forward_segment_seconds"])
@@ -220,7 +220,15 @@ class ParallelPlanner(SegmentedPlanner):
     def search(self, algorithm="wa_lpa_star", accept=None):
         try:
             with direction_lease():
-                return self._search(algorithm, accept)
+                try:
+                    return self._search(algorithm, accept)
+                except TemporalSearchExhausted as exc:
+                    limit = integer_setting("ROUTE_PLAN_MAX_TEMPORAL_LABELS", DEFAULT_MAX_TEMPORAL_LABELS)
+                    if (self.deep_search_at is None or self.best is not None or limit < 64
+                            or exc.diagnostics.get('limit_type') != 'arrival_labels' or memory_pressure()):
+                        raise
+                    # Both direction processes and the validator have stopped.
+                    return self.bounded_suffix_search(self.labels['forward'].values(), accept, limit)
         finally:
             self.release_search_state()
 
@@ -264,7 +272,7 @@ class ParallelPlanner(SegmentedPlanner):
                 item["connection"].send(dict(type="start", token=token, dataset=dataset_spec,
                     request=worker_request, bbox=self.bbox,
                     algorithm=self.algorithm, deadline=deadline, weather_loading_mode=self.weather.loading_mode,
-                    use_window_hints=self.use_window_hints))
+                    use_window_hints=self.use_window_hints, deep_search_at=self.deep_search_at))
                 sent.add(role)
                 # A short search can close before the other direction's first
                 # batch. Track the assigned process without claiming expansion.
@@ -339,7 +347,8 @@ class ParallelPlanner(SegmentedPlanner):
                     # Verified goal arrivals and local joins get first access
                     # to validation; a fair oldest-first slot retains remote
                     # proposals rather than letting them block the first route.
-                    priorities = {'cached_seed':-2, 'timed_corridor':-1, 'distance_corridor':-1,
+                    priorities = {'deep_goal':-3, 'deep_corridor':-3, 'deep_connection':-3,
+                                  'cached_seed':-2, 'timed_corridor':-1, 'distance_corridor':-1,
                                   'forward_goal':0, 'reverse_start':0, 'bidirectional_join':1,
                                   'early_temporal_connection':1, 'thirty_minute_connection':2}
                     index = (0 if self.validation_turn % 8 == 0 else min(range(len(self.pending)),

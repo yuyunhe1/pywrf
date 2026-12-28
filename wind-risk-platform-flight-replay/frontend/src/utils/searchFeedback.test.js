@@ -32,6 +32,51 @@ test('visibility uses the unpadded estimate; the 10s allowance is not the long s
   assert.equal(firstSearchBudget({...task,first_search_summary:undefined}),null)
 })
 
+test('specified deep search counts down from the server budget and shows the meter even for quick estimates', () => {
+  const summary = { status: 'searching', estimated_search_seconds: 2, estimated_budget_seconds: 12,
+    first_solution_budget_seconds: 72, deep_search_seconds: 60, search_elapsed_seconds: 10 }
+  const state = { status: 'running', elapsed_seconds: 500, first_search_summary: summary }
+  assert.equal(firstSearchBudget(state, undefined, 600, 100), null)
+
+  const meter = createBudgetMeter()
+  const feedback = []
+  const update = createSearchFeedback(value => feedback.push(value), () => 100)
+  update(state)
+  summary.status = 'deep_search'
+  summary.search_elapsed_seconds = 15
+  summary.deep_search_remaining_seconds = 58
+  update(state)
+  const deep = firstSearchBudget(state, undefined, 600, 100)
+  assert.equal(deep.used, 15)
+  assert.deepEqual(feedback.at(-1), { label:'风速太大，正在深度搜索', detail:'' })
+  assert.equal(meter(deep, 100).label, '风速太大，正在深度搜索')
+  assert.equal(meter(deep, 100).seconds, 58)
+  assert.equal(meter(deep, 40100).seconds, 18)
+  assert.equal(meter(deep, 58100).seconds, 0)
+  assert.ok(meter(deep, 58100).fraction < 1)
+
+  summary.status = 'found'
+  assert.equal(meter(firstSearchBudget({ ...state, feasible: true }, 63100, 660, 58100), 58100).label, '比较可行航线')
+  assert.equal(firstSearchBudget({ ...state, status: 'awaiting_future_confirmation' }), null)
+})
+
+test('specified estimates prefer the server countdown over browser time and network delay', () => {
+  const summary = { status: 'searching', estimated_search_seconds: 8, estimated_budget_seconds: 18,
+    first_solution_budget_seconds: 78, deep_search_seconds: 60, search_elapsed_seconds: 6 }
+  const state = { status: 'running', elapsed_seconds: 90, first_search_summary: summary }
+  const meter = createBudgetMeter()
+  const budget = firstSearchBudget(state, undefined, 120, 100)
+  assert.equal(meter(budget, 100).seconds, 12)
+  const lastNormal = meter(budget, 12100)
+  assert.equal(lastNormal.label, '风速太大，正在深度搜索')
+  assert.equal(lastNormal.seconds, 60)
+  summary.status = 'deep_search'
+  summary.search_elapsed_seconds = 22
+  const deep = firstSearchBudget(state, undefined, 130, 12100)
+  assert.equal(meter(deep, 12100).seconds, 56)
+  assert.ok(meter(deep, 12100).fraction > lastNormal.fraction)
+})
+
 test('range estimates share the three-second threshold and finish evenly over ten seconds',()=>{
   const task={status:'running',workflow:{stage:'range_search'},first_search_summary:{status:'searching',estimated_search_seconds:2.98}}
   assert.equal(firstSearchBudget(task),null)

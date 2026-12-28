@@ -29,7 +29,7 @@ const earliestContinuous = card => card.windows.departure_windows.some(row => Da
       <button v-if="busy" class="text-button" @click="$emit('cancel')">停止</button></div>
     <template v-if="workflow.mode === 'departure_range'">
       <p>{{ formatDepartureTime(workflow.departure_start_at) }} — {{ formatDepartureTime(workflow.departure_end_at) }}</p>
-      <p v-if="Number.isFinite(workflow.min_verified_peak_mps)">最低已确认峰值 {{ workflow.min_verified_peak_mps.toFixed(2) }} m/s · 择短上限 {{ workflow.peak_wind_limit_mps.toFixed(2) }} m/s</p>
+      <p v-if="Number.isFinite(workflow.min_verified_peak_mps)">最低全程峰值风速 {{ workflow.min_verified_peak_mps.toFixed(2) }} m/s</p>
     </template>
     <div v-for="(card,index) in workflow.recommendations || []" :key="card.id" class="recommendation-card" :data-recommendation-id="card.id"
       :class="{ 'selectable-card':workflow.mode === 'departure_range', 'selected-card':workflow.mode === 'departure_range' && selectedId === card.id }"

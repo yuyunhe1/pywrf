@@ -32,7 +32,9 @@ MODEL = "TEN_MINUTE_BIDIRECTIONAL_INTERVAL_V1"
 CORRIDOR_COUNTERS = (
     "corridor_expanded", "corridor_candidates", "distance_corridor_expanded", "distance_corridor_candidates",
 )
+DEEP_COUNTERS = ("deep_search_pops", "deep_connection_attempts", "deep_corridor_expanded", "bounded_suffix_searches")
 FIRST_SEARCH_COUNTERS = (
+    *DEEP_COUNTERS,
     "window_hint_updates", "window_hint_pops", "window_hint_on_time_pops",
     "forward_expanded", "backward_expanded", "forward_labels", "backward_labels",
     "connection_attempts", "pending_connections", "pending_validations", "complete_candidates",
@@ -207,6 +209,9 @@ class SegmentedPlanner:
         self.tried, self.calibrated = set(), set()
         self.front_f, self.front_b = [], []
         self.wind_guidance=None
+        self.deep_search_at = None
+        self.deep_frontier = self.deep_corridor = self.closest_prefix = None
+        self.stats.update(dict.fromkeys(DEEP_COUNTERS, 0))
         self.corridor = self.first_corridor()
         self.stats.update(dict.fromkeys(CORRIDOR_COUNTERS, 0))
         self.use_window_hints = bool(integer_setting("ROUTE_PLAN_REVERSE_WINDOW_ORDER",1))
@@ -298,6 +303,12 @@ class SegmentedPlanner:
         if self.kernel.offer(key, label, label.cost, hint):
             self.forward_at[label.node].append(label)
             self.stats["forward_labels"] += 1
+            if self.deep_search_at is not None and self.best_cost == math.inf:
+                if self.deep_frontier is not None:
+                    heapq.heappush(self.deep_frontier, (remaining, label.cost, next(self.serial), key))
+                elif (label.pending is None and label.node != self.graph.goal and
+                      (self.closest_prefix is None or (remaining, label.cost) < self.closest_prefix[:2])):
+                    self.closest_prefix = (remaining, label.cost, label)
             if self.window_order.targets and self.best_cost == math.inf:
                 self.window_order.offer(key,label,self.kernel.last_serial)
 
@@ -434,7 +445,7 @@ class SegmentedPlanner:
                 head = self.graph.backward_head(label.node) if hasattr(self.graph, 'backward_head') else [self.start]
                 self._candidate([*head, *self.suffix(label)], "thirty_minute_connection")
 
-    def first_corridor(self):
+    def first_corridor(self, seed=None):
         """Alternate strategy-ranked and distance-ranked arrivals on the same timed graph.
 
         Each bounded queue settles one arrival per node independently. Only
@@ -445,11 +456,11 @@ class SegmentedPlanner:
         capacity = min(4096, label_limit // 2) if label_limit else 4096
         if capacity == 0:
             return
-        first = Forward(self.graph.start, self.start, self.departure, 0., 0.)
+        first = seed or Forward(self.graph.start, self.start, self.departure, 0., 0.)
         active = deque()
         for by_distance in (False, True):
             kernel = LocalKernel(self.algorithm)
-            kernel.offer(first.node, first, 0., 0.)
+            kernel.offer(first.node, first, first.distance if by_distance else first.cost, 0.)
             active.append((by_distance, kernel, set()))
         distance_limit = self.weather.request.max_route_distance_km
         while active:
@@ -465,8 +476,11 @@ class SegmentedPlanner:
                 self.stats["corridor_candidates"] += 1
                 if by_distance:
                     self.stats["distance_corridor_candidates"] += 1
-                self._candidate(self.prefix(label), "distance_corridor" if by_distance else "timed_corridor")
+                phase = "distance_corridor" if by_distance else "timed_corridor"
+                self._candidate(self.prefix(label), "deep_corridor" if seed else phase)
                 continue
+            if seed:
+                self.stats["deep_corridor_expanded"] += 1
             settled.add(label.node)
             self.stats["corridor_expanded"] += 1
             if by_distance:
@@ -506,13 +520,120 @@ class SegmentedPlanner:
             active.append(branch)
             yield
 
+    def bounded_suffix_search(self, labels, accept, limit):
+        """Continue from checked prefixes if the full tree hits the label cap.
+
+        Release both large indexes before trying independent bounded corridors.
+        Only retain ordinary nodes: virtual IDs refer to the old graph's chains.
+        """
+        def ranked():
+            for index, label in enumerate(labels):
+                if index % 1024 == 0:
+                    checkpoint()
+                node = label.node[2] if label.node[0] == 'leg' else label.node
+                if label.pending is not None or node[0] in ('segment', 'boundary', 'range_boundary'):
+                    continue
+                yield self.forward_bound(label.node, label.point), label.cost, index, label
+
+        # Give different positions and passage frames a first turn. Other exact
+        # arrival times at the same node are still tried after those representatives.
+        found, seeds, later = set(), [], []
+        for _, _, _, label in heapq.nsmallest(min(4096, limit // 4), ranked()):
+            group = (label.node, frame_time(label.stamp))
+            (later if group in found else seeds).append(label)
+            found.add(group)
+        # A dict_values view can otherwise keep every parent chain alive.
+        del labels
+        self.release_search_state()
+        compact = SegmentedPlanner(self.weather, self.start, self.end, self.stats['search_domain_bbox'], graph=self.graph)
+        compact.algorithm, compact.accept = self.algorithm, accept
+        compact.began, compact.stats = self.began, self.stats
+        compact.candidate_previews = self.candidate_previews
+        try:
+            for seed in itertools.chain(seeds, later):
+                checkpoint()
+                pressure = memory_pressure()
+                if pressure:
+                    raise TemporalSearchExhausted('搜索达到可用内存资源上限', {**self.diagnostics(), **pressure})
+                self.stats['bounded_suffix_searches'] += 1
+                compact._try_deep_connection(seed)
+                for index, _ in enumerate(compact.first_corridor(seed)):
+                    if index % 64 == 0:
+                        compact.progress()
+                    if compact.best and self.weather.request.stop_on_first_feasible:
+                        break
+                if compact.best and self.weather.request.stop_on_first_feasible:
+                    break
+            if compact.best:
+                compact.best.update(self.diagnostics(), planning_time_ms=(time.monotonic() - self.began) * 1000)
+                return compact.best
+            raise TemporalSearchExhausted('达到搜索状态上限，已检查保留的候选航段',
+                                          {**self.diagnostics(), 'limit_type': 'arrival_labels'})
+        finally:
+            compact.release_search_state()
+
+    def _start_deep_search(self):
+        # Only live forward labels have a verified prefix at an exact passage
+        # time. The rejected, full-length UI previews cannot be used as seeds.
+        queue = []
+        for index, (key, label) in enumerate(self.kernel.records.items()):
+            if index % 1024 == 0:
+                checkpoint()
+            queue.append((self.forward_bound(label.node, label.point), label.cost, next(self.serial), key))
+        heapq.heapify(queue)
+        self.deep_frontier = queue
+        # The closest label ever reached can already have been expanded. Give
+        # it another, bounded suffix search with its real parent chain and ETA.
+        if self.closest_prefix is not None:
+            seed = self.closest_prefix[2]
+            if seed.parent is not None:
+                self.deep_corridor = self.first_corridor(seed)
+                self._try_deep_connection(seed)
+        self.closest_prefix = None
+
+    def _try_deep_connection(self, label):
+        if label.node == self.graph.goal or not label.parent:
+            return
+        tail = self.graph.forward_tail(label.node) if hasattr(self.graph, 'forward_tail') else [self.end]
+        self.stats["deep_connection_attempts"] += 1
+        stamp, start = label.stamp, label.point
+        for target in tail:
+            edge = self.weather.edge(start, target)
+            if not edge.allowed(stamp):
+                return
+            start, stamp = target, stamp + edge.duration
+        # The same complete-route verifier must still check the assembled path.
+        self._candidate([*self.prefix(label), *tail], "deep_connection")
+
+    def _nearest_forward(self):
+        while self.deep_frontier:
+            _, cost, _, key = heapq.heappop(self.deep_frontier)
+            label = self.kernel.take(key, cost)
+            if label is not None:
+                self.stats["deep_search_pops"] += 1
+                return label
+        return None
+
     def expand_forward(self):
-        if self.corridor is not None:
+        deep = (self.deep_search_at is not None and self.best_cost == math.inf
+                and time.monotonic() >= self.deep_search_at)
+        if deep and self.deep_frontier is None:
+            self._start_deep_search()
+        if deep and self.deep_corridor is not None:
+            if next(self.deep_corridor, False) is False:
+                self.deep_corridor = None
+        elif self.corridor is not None:
             if next(self.corridor, False) is False:
                 self.corridor = None
         label = None
         count = self.stats["forward_expanded"]
-        if self.use_window_hints and count >= 128 and count % 4 == 0 and self.best_cost == math.inf:
+        # Keep one in four turns for ordinary cost and reverse-window order.
+        # Neither a dead end nor an earlier arrival can delete another label.
+        if deep and (not self.stats["deep_search_pops"] or count % 4):
+            label = self._nearest_forward()
+        probe_tail = label is not None and self.stats["deep_search_pops"] % 32 == 1
+        if (label is None and self.use_window_hints and count >= 128 and count % 4 == 0
+                and (not deep or count % 8 == 0) and self.best_cost == math.inf):
             update = self.pending_hint or self.reverse_windows.update()
             if update:
                 revision, targets = update
@@ -536,7 +657,7 @@ class SegmentedPlanner:
         for backward in self.backward_at.get(label.node, ()):
             self.connect(label, backward)
         if label.node == self.graph.goal:
-            self._candidate(self.prefix(label), "forward_goal")
+            self._candidate(self.prefix(label), "deep_goal" if deep else "forward_goal")
             return True
         self.calibrate("forward", label)
         remaining = frame_time(label.stamp) + STEP - label.stamp
@@ -562,6 +683,8 @@ class SegmentedPlanner:
                 arrived = boundary  # float arithmetic only; no waiting duration
             self._offer_f(Forward(node, end, arrived, cost,
                                   label.distance + edge.distance_km, label, pending))
+        if probe_tail:
+            self._try_deep_connection(label)
         return True
 
     def expand_backward(self):
@@ -664,6 +787,9 @@ class SegmentedPlanner:
         if self.corridor is not None:
             self.corridor.close()
             self.corridor = None
+        if self.deep_corridor is not None:
+            self.deep_corridor.close()
+        self.deep_frontier = self.deep_corridor = self.closest_prefix = None
         for name in ('forward_at','backward_at','reverse_coverage','reverse_queue','alternative_queue',
                      'front_f','front_b','tried','calibrated','labels','buckets','f_times','b_windows',
                      'joins','pending','covered','ids','delta','candidates','calibration_scores'):
@@ -723,6 +849,8 @@ class SegmentedPlanner:
                 if pressure:
                     raise TemporalSearchExhausted("搜索达到可用内存资源上限；保留已验证结果", {**self.diagnostics(), **pressure})
             if limit and self.stats["forward_labels"] + self.stats["backward_labels"] >= limit:
+                if self.deep_search_at is not None and self.best is None and limit >= 64:
+                    return self.bounded_suffix_search(itertools.chain.from_iterable(self.forward_at.values()), accept, limit)
                 raise TemporalSearchExhausted("搜索达到时间标签资源上限；保留已验证结果", {**self.diagnostics(), "limit_type": "arrival_labels"})
             # Activate another arrival frame without preloading its weather.
             if time.monotonic() >= next_enable or not self.reverse_queue:

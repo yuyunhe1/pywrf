@@ -1,3 +1,5 @@
+const deepSearchLabel = '风速太大，正在深度搜索'
+
 const phaseLabels = {
   submitting: '正在提交规划请求',
   waiting_for_previous: '正在释放上一次规划资源',
@@ -5,19 +7,20 @@ const phaseLabels = {
   preparing: '正在准备预报风场',
   searching: '正在搜索可行航线',
   validating: '搜索并复核候选航线',
+  deep_search: deepSearchLabel,
   found: '正在比较可行航线',
   future_search: '正在比较未来起飞时刻',
   reconnecting: '正在重连原规划任务',
 }
 
-// Keep the presentation estimate independent of the (much longer) search
-// safety limit. The 3 s threshold applies before adding transport/render time.
+// The 3 s visibility threshold applies before adding transport/render time.
+// Specified-time jobs with a server budget use its clock after queueing.
 export function firstSearchBudget(state, comparisonEnds, sinceSubmit, now = performance.now()) {
   const summary = state?.first_search_summary
   const estimate = summary?.estimated_search_seconds
   if (!Number.isFinite(estimate) || !['running', 'completed', 'timed_out'].includes(state.status)) return null
   const comparing = Number.isFinite(comparisonEnds)
-  if (!comparing && (state.status !== 'running' || state.feasible || !['preparing', 'searching'].includes(summary.status)
+  if (!comparing && (state.status !== 'running' || state.feasible || !['preparing', 'searching', 'deep_search'].includes(summary.status)
     || state.workflow?.stage && !['preparing', 'specified_search', 'range_search'].includes(state.workflow.stage))) return null
   const queue = (state.queue_wait_seconds ?? 0) + (summary.queue_wait_seconds ?? 0)
   if (summary.mode === 'departure_range') {
@@ -39,6 +42,20 @@ export function firstSearchBudget(state, comparisonEnds, sinceSubmit, now = perf
       delayed: Boolean(summary.anchor_delay),
       total: expected + 10, reconnecting:Boolean(state.server_reconnecting),
       frames:summary.screen_frames, frameTotal:summary.screen_total }
+  }
+  // A cold weather load does not yet have a wind-adjusted deadline.
+  if (summary.status === 'preparing' && state.workflow?.mode === 'specified_time') return null
+  const normalBudget = summary.estimated_budget_seconds
+  if (Number.isFinite(normalBudget) && Number.isFinite(summary.search_elapsed_seconds)) {
+    const used = Math.max(0, summary.search_elapsed_seconds)
+    const deep = summary.status === 'deep_search'
+    const deepDuration = summary.deep_search_seconds ?? 60
+    const remaining = summary.deep_search_remaining_seconds
+      ?? (summary.first_solution_budget_seconds ?? normalBudget + deepDuration) - used
+    if (estimate < 3 && !deep && used < normalBudget) return null
+    return { specified: true, total: normalBudget, used, at: now, comparisonEnds,
+      reconnecting: Boolean(state.server_reconnecting), deep, deepDuration,
+      deepRemaining: Math.min(deepDuration, Math.max(0, remaining)) }
   }
   if (estimate < 3) return null
   const elapsed = Math.max(0, (sinceSubmit ?? state.elapsed_seconds ?? 0) - queue)
@@ -81,6 +98,19 @@ export function createBudgetMeter() {
         : phase === 'deep' && budget.attempted ? `已尝试 ${budget.attempted} 个时刻`
         : extended ? `已用 ${Math.floor(elapsed)} 秒` : null
       return { fraction, label, detail, seconds: detail ? null : Math.ceil(total - elapsed) }
+    }
+    if (budget.specified) {
+      // Interpolate only the clock provided by the server. No route change or
+      // confirmation action is inferred from this local animation.
+      if (budget.deep || elapsed >= total) {
+        const left = Math.max(0, budget.deep ? budget.deepRemaining - (elapsed - budget.used)
+          : budget.deepDuration - (elapsed - total))
+        const remaining = budget.deepDuration > 0 ? left / budget.deepDuration : 0
+        fraction = Math.max(fraction, .85 + .13 * (1 - remaining))
+        return { fraction, label: deepSearchLabel, seconds: Math.ceil(left), deep: true }
+      }
+      fraction = Math.max(fraction, .85 * Math.min(1, ratio))
+      return { fraction, label: '搜索航线', seconds: Math.max(0, Math.ceil(total - elapsed)) }
     }
     const progress = ratio <= 1 ? .85 * ratio : .85 + .09 * (1 - 1 / ratio)
     fraction = Math.max(fraction, progress)

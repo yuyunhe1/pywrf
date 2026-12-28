@@ -32,7 +32,7 @@ def mkdir(sftp,path):
 
 def stage(client):
     source=BACKEND/'server_wrf_10min'
-    name=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    name='20261209-c1r-gpu-cpu-loan'
     directory=BASE+'/operations/native_wrf_10min/'+name
     source_manifest=json.loads((source/'upstream/SOURCE.json').read_text(encoding='utf-8'))
     expected={k:v['sha256'] for k,v in source_manifest['files'].items() if k.endswith('.py')}
@@ -50,7 +50,7 @@ print(json.dumps(dict(numpy=numpy.__version__,netcdf=netCDF4.__version__,source_
 """%(BASE,expected))
     hashes={}
     with client.open_sftp() as sftp:
-        mkdir(sftp,directory)
+        sftp.mkdir(directory)
         for path in source.rglob('*'):
             if not path.is_file() or '__pycache__' in path.parts:continue
             relative=path.relative_to(source).as_posix();target=directory+'/'+relative
@@ -82,6 +82,8 @@ print(json.dumps(dict(compiled=True,gpu_asset_files=assets,history_interval='60,
 def start(client,allow_idle=False):
     state=json.loads((WORK/'server-runtime.json').read_text(encoding='utf-8'))
     directory=state['directory']
+    if 'cpu_loan.py' in state['files']:
+        raise RuntimeError('CPU loan release requires the coordinated switch_release.py cutover')
     code="""
 import os,sys,signal,time,subprocess,json,shlex
 from pathlib import Path

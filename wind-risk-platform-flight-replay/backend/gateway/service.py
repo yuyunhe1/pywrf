@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.websockets import WebSocketDisconnect
 
+from .downscale import router as downscale_router
 from .sync import synchronize_gfs
 from .weather_views import WeatherViews
 from app.route_jobs import POLL_OWNER_HEADER
@@ -534,6 +535,7 @@ async def lifespan(app):
 
 
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+app.include_router(downscale_router(STATE))
 
 
 @app.get("/api/platform/status")

@@ -494,7 +494,8 @@ def sync_complete_cycle(args):
     root = Path(args.output_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     now = parse_now(args)
-    prune_managed_cycles(root, datetime.now(timezone.utc))
+    if os.getenv('PLATFORM_GFS_RETENTION_MANAGED') != '1':
+        prune_managed_cycles(root, datetime.now(timezone.utc))
     cycle = latest_complete_cycle(args, now)
     name = cycle.strftime("%Y%m%d%H")
     folder = root / name

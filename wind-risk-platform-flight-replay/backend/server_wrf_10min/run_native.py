@@ -210,8 +210,10 @@ def once(args):
     else:
         stage=args.wrfout_dir/('.staging-'+label+'-'+uuid4().hex);stage.mkdir(parents=True)
         from gpu_runner import run
+        from cpu_loan import production_priority
         try:
-            run(cycle,args,stage)
+            with production_priority(args.base_dir):
+                run(cycle,args,stage)
             validate_raw(stage,cycle,args.forecast_hours)
             os.replace(str(stage),str(destination))
         finally:
@@ -237,8 +239,10 @@ def parse_args():
 def main():
     args=parse_args()
     from gpu_runner import configure_cpu
+    from cpu_loan import advertise
     configure_cpu(args.num_proc)
     with production_lock(args.base_dir):
+        advertise(args.base_dir,Path(__file__).resolve().parent)
         while True:
             try:once(args)
             except (Exception,SystemExit) as exc:

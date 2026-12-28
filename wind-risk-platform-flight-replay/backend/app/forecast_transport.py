@@ -54,6 +54,8 @@ def describe_dataset(dataset):
 
 def open_dataset(body):
     from . import wrf_cache_provider as wrf, gfs_provider as gfs
+    from .forecast_retention import pin
+    lease = pin(body['source'],body['cycle']) if any('product' in row for row in body['frames']) else None
     stats, frames = IOStats(), []
     axes = [(np.asarray(x), np.asarray(y)) for x, y in body['axes']]
     for item in body["frames"]:
@@ -68,6 +70,7 @@ def open_dataset(body):
                 decoder = lambda pinned=pinned: gfs.get_frozen_grid(pinned, body["level"])
                 stats.values["full_decode_source_cells_known"] = False
             product = Product(spec["digest"], body["level"], spec["source"], decoder, stats, grid, spec.get("source_cells"))
+            product.lease = lease
             product.descriptor = spec
             grid = product.grid()
         else:

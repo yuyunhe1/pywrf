@@ -21,9 +21,12 @@ BACKUP = ROOT/'rollback/active.json'
 
 
 def write_marker(data):
-    p = MARKER.with_name('.active-'+uuid4().hex)
-    p.write_bytes(data)
-    os.replace(str(p),str(MARKER))
+    from cpu_loan import production_priority
+
+    with production_priority(BASE):
+        p = MARKER.with_name('.active-'+uuid4().hex)
+        p.write_bytes(data)
+        os.replace(str(p),str(MARKER))
 
 
 def watcher():

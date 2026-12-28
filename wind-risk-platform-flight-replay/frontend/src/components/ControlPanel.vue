@@ -1,4 +1,5 @@
 <script setup>
+import CustomDownscaleDialog from './CustomDownscaleDialog.vue'
 import DepartureRangeDialog from './DepartureRangeDialog.vue'
 import WorkspaceIcon from './WorkspaceIcon.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
@@ -47,6 +48,8 @@ const props = defineProps({
   savedRoutes: { type: Array, required: true },
   areaSelection: { type: Object, required: true },
   areaPresets: { type: Object, required: true },
+  downscaleViewport: Array,
+  activeDownscale: Object,
   loading: Boolean,
   planningWeatherReady: Boolean,
   replayActive: Boolean,
@@ -79,8 +82,11 @@ const vFocus = {
   }
 }
 
-const emit = defineEmits(['reload', 'clear-route', 'pick-start', 'pick-end', 'plan-route', 'cancel-plan', 'save-route', 'load-routes', 'delete-route', 'focus-area', 'import-route-file', 'draw-custom-route', 'recommend-range', 'export-route', 'notice', 'recommend-detour', 'detour-segment', 'detour-limit', 'cancel-recommendation'])
+const emit = defineEmits(['reload', 'clear-route', 'pick-start', 'pick-end', 'plan-route', 'cancel-plan', 'save-route', 'load-routes', 'delete-route', 'focus-area', 'import-route-file', 'draw-custom-route', 'recommend-range', 'export-route', 'notice', 'recommend-detour', 'detour-segment', 'detour-limit', 'cancel-recommendation', 'view-downscale', 'exit-downscale', 'pick-downscale-center'])
 const settingsOpen = defineModel('settingsOpen', { type: Boolean, default: false })
+const downscaleOpen = ref(false)
+const downscaleStatus = ref('')
+const downscaleLabels = { restoring: '恢复中', queued: '排队中', running: '计算中', failed: '未完成', completed: '已完成' }
 // Editable planning templates, not ratings inferred from the aircraft's size.
 const aircraftPresets = [
   { label: '小型', wind: 5.4, shear: 3.0 },
@@ -114,6 +120,7 @@ function confirmDeparture(value) {
 const panelContentRef = ref()
 const tabScrollPositions = new Map()
 watch(() => props.activeTab, async (id, previous) => {
+  if (id !== 'weather') downscaleOpen.value = false
   const panel = panelContentRef.value
   const previousTab = panel?.querySelector(`#control-tabpanel-${previous}`)
   if (previousTab?.getClientRects().length) {
@@ -485,6 +492,8 @@ defineExpose({ refreshJsonDialog })
       </el-table-column>
     </el-table>
   </el-dialog>
+  <CustomDownscaleDialog v-model="downscaleOpen" @pick-center="$emit('pick-downscale-center', $event)"
+    @status="downscaleStatus = $event" :viewport="downscaleViewport" @view-downscale="$emit('view-downscale', $event)" />
   <div class="panel-body control-body" :inert="drawingSaving" :aria-busy="drawingSaving">
     <div ref="panelContentRef" class="panel-content">
       <div v-show="activeTab === 'weather'" id="control-tabpanel-weather" class="control-tab-panel" role="tabpanel" aria-labelledby="control-tab-weather" tabindex="0">
@@ -496,6 +505,7 @@ defineExpose({ refreshJsonDialog })
             <label>数据源
               <el-select v-model="selection.source" class="glass-select" popper-class="glass-select-popper" filterable
                 clearable placeholder="请选择数据源" @clear="handleSourceClear">
+                <el-option v-if="activeDownscale" label="自定义 WRF" value="custom" />
                 <el-option v-for="item in dataSources" :key="item.value" :label="item.label" :value="item.value" />
               </el-select>
             </label>
@@ -506,6 +516,14 @@ defineExpose({ refreshJsonDialog })
                 <el-option v-for="level in options.levels" :key="level" :label="level" :value="level" />
               </el-select>
             </label>
+          </div>
+          <div class="wind-resolution" aria-label="风场数据分辨率">
+            <div :class="{ selected: selection.source === 'gfs' }" aria-label="GFS 数据：时间分辨率 1 小时，空间分辨率 0.25 度，约 25 公里">
+              <strong>GFS</strong><span>1 小时</span><span>0.25°（约 25 km）</span>
+            </div>
+            <div :class="{ selected: selection.source === 'wrf' || activeDownscale }" aria-label="WRF 降尺度数据：时间分辨率 10 分钟，空间分辨率 3 公里">
+              <strong>WRF 降尺度</strong><span>10 分钟</span><span>3 km</span>
+            </div>
           </div>
           <label>单时刻风场选择
             <el-select v-model="selection.validTime" class="glass-select" popper-class="glass-select-popper" filterable
@@ -547,9 +565,9 @@ defineExpose({ refreshJsonDialog })
         <h2><WorkspaceIcon class="section-title-icon" name="location" />区域定位</h2>
         <div class="region-body" role="region" aria-label="区域定位" tabindex="0">
           <div class="grid-3">
-            <label>片区选择
+            <label>区域选择
               <el-select :model-value="areaSelection.region" class="glass-select" popper-class="glass-select-popper"
-                filterable clearable placeholder="请选择片区" @update:model-value="handleAreaChange('region', $event)"
+                filterable clearable placeholder="请选择区域" @update:model-value="handleAreaChange('region', $event)"
                 @clear="handleAreaChange('region', '')">
                 <el-option v-for="item in areaPresets.region" :key="item.value" :label="item.label" :value="item.value" />
               </el-select>
@@ -571,14 +589,20 @@ defineExpose({ refreshJsonDialog })
               </el-select>
             </label>
           </div>
-          <div class="region-note" role="status">
-            <WorkspaceIcon name="location" />
-            <div class="region-note-copy">
-              <strong>{{ areaTarget?.label ?? '地图定位' }}</strong>
-              <span>{{ areaTargetCenter ? `预设中心 ${areaTargetCenter}` : '选择片区、省份或项目，地图会跳转到对应位置。' }}</span>
-            </div>
+          <div v-if="areaTargetCenter && !activeDownscale" class="region-location-summary" role="status">
+            <strong>{{ areaTarget?.label }}</strong>
+            <span>{{ areaTargetCenter }}</span>
+          </div>
+          <div v-if="activeDownscale" class="region-location-summary downscale-active">
+            <span role="status">显示自定义 WRF · {{ activeDownscale.hours }} 小时</span>
+            <button type="button" class="text-button" @click="$emit('exit-downscale')">返回常规预报</button>
           </div>
           <div id="control-actions-weather"></div>
+        </div>
+        <div class="region-location-actions">
+          <button type="button" class="primary wind-load-button" @click="downscaleOpen ? $emit('pick-downscale-center') : downscaleOpen = true">
+            {{ downscaleOpen ? '返回降尺度设置' : '自定义降尺度' }}<span v-if="!downscaleOpen && downscaleStatus && !activeDownscale" aria-live="polite"> · {{ downscaleLabels[downscaleStatus] }}</span>
+          </button>
         </div>
       </section>
       </div>

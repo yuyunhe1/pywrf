@@ -9,6 +9,7 @@ from uuid import uuid4
 import numpy as np
 
 from .wrf_native_schema import npz_metadata, validate_index
+from .forecast_store import check_cache_space
 
 
 def digest(path):
@@ -34,6 +35,7 @@ def sync(provider):
                     skipped+=1
                     continue
                 temporary=target.with_name(target.name+'.'+uuid4().hex+'.part')
+                check_cache_space(row['size_bytes'], target.parent)
                 try:
                     path=provider._remote_path(row['path'])
                     before=sftp.stat(path)

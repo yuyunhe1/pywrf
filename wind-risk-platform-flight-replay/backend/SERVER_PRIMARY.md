@@ -24,6 +24,27 @@ Invoke-RestMethod http://127.0.0.1:18080/api/platform/status
 
 正在计算的任务单独获得 40 秒重连时间。页面轮询优先查询原节点的任务编号，查询成功即清零任务失联计时，即使新规划已转本机。如果持续失联且已有验收结果，网关保留该结果。尚无结果时，网关等待本机就绪，核对原批次、高度、时间模型、空间风险模型及文件哈希后，使用原起飞时刻在本机重算一次。指纹不同则提示用户重新选择预报。页面拥有者的失联回收时限仍为 60 秒。节点切换和 SSH 转发退出记录在网关错误日志中。
 
+创建任务的页面在每次进度查询中携带页面标识和本次提交序号。执行节点收到匹配查询或 WebSocket 心跳时，均会重置 60 秒离线计时。其他页面、旧提交和普通状态查询不能续期。关闭页面仍会立即请求取消；关闭通知丢失时，从最后一次有效联系起满 60 秒回收。网关断线时从缓存返回的进度不会延长执行节点上的任务。
+
+## 每日清理
+
+`wind-platform-retention.timer` 在服务器本地时间（Asia/Shanghai）02:00 唤起一次维护任务。使用 `Persistent=true`，错过执行时间可在恢复后补跑。脚本按当前运行的主节点容器 ID 和实际挂载定位数据，仅当身份、部署目录和访问模式匹配时才进入普通风场清理。API 容器开启 `PLATFORM_SERVER_RETENTION=1`，用跨进程批次锁保护读者，GFS 清理和下载互斥。
+
+- 平台只处理可识别的旧 GFS 文件、派生风场及遗留临时文件。已发布的 WRF 批次、仍在预报期内的批次、最近两个受管 GFS 批次、最近 24 小时使用或写入的批次、已保存航线引用的批次和有读取锁的文件优先保留。
+- 原始 d02 输出、GPU 工作文件、WPS 的 GFS 输入需起报至少 72 小时，且已超过 24 小时未写入。保留最新两个完整预报、保存记录、运行中的自定义任务和打开的文件。仅处理已退出发布目录索引的 NPZ 批次，不改两个发布索引。地理资料、程序和航线数据库均不参与回收。
+- 自定义降尺度结果仅处理已完成或失败超过 24 小时、目录完整且未在使用的任务。详情见[自定义降尺度](CUSTOM_DOWNSCALE.md)。
+
+在本机 `backend` 目录执行 `.\.venv\Scripts\python.exe scripts/deploy_server_retention.py --install` 可更新管理脚本；先在服务器试算，三部分均成功才启用定时器。可直接在服务器检查状态或只读预演：
+
+```bash
+systemctl list-timers --all wind-platform-retention.timer
+/opt/miniconda3/envs/pywrf/bin/python3.7 -B /root/pyWRF-automation/operations/platform_retention/current/daily_retention.py
+journalctl -u wind-platform-retention.service -n 30 --no-pager
+cat /root/pyWRF-automation/operations/platform_retention/last-run.json
+```
+
+`last-run.json` 在首次正式执行后生成。`planned_*` 为试算值，`removed_bytes` 为实际删除文件的统计值；使用中或清理前发生变化的文件可在正式执行时跳过。
+
 ## 部署和数据
 
 服务器工程位于 `/root/pyWRF-automation/wind-platform-api/`。生产容器为 `wind-platform-primary`，代码只读挂载在 `/srv/platform`。容器只监听服务器回环，通过 VPN 内的 SSH 访问。生产端口 8000、8001 继续由原服务使用。

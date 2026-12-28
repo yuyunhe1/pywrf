@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { effectScope, nextTick, shallowRef } from 'vue'
 import { clipWindCanvas, intersectCanvasRects, projectWindBounds } from './windCanvasBounds.js'
-import { containsWindPoint, gfsBackgroundSelection, wrfBackgroundTarget, wrfWindDomain } from './wrfWindBackground.js'
+import { containsWindPoint, downscaleWindBounds, gfsBackgroundSelection, isGfsBackgroundFrame, wrfBackgroundTarget, wrfWindDomain } from './wrfWindBackground.js'
 import { useWrfWindBackground } from './useWrfWindBackground.js'
 
 const china = [73, 18, 135, 54]
@@ -41,6 +41,25 @@ test('all six WRF frames share their corresponding GFS hour and missing hours st
   })
   assert.equal(gfsBackgroundSelection(catalogue, targetAt('12:10')), null)
   assert.equal(gfsBackgroundSelection(catalogue, { ...first, level: '300m AGL' }), null)
+})
+
+test('a custom product uses the requested boundary instead of the outer model grid', () => {
+  const bounds = [117.03, 30.01, 119.96, 32.41]
+  const wind = wrf('2026-12-07T10:30:00Z', { downscale_bounds: bounds })
+  assert.deepEqual(downscaleWindBounds(wind), bounds)
+  assert.deepEqual(wrfWindDomain(wind), bounds)
+  assert.equal(containsWindPoint(wrfWindDomain(wind), 117, 32), false)
+  assert.equal(downscaleWindBounds(wrf(wind.metadata.valid_time, { downscale_bounds: [118, 30, 117, 32] })), null)
+})
+
+test('include clipping paints only the requested region when padding cells lie beyond it', () => {
+  const map = { latLngToContainerPoint: ([lat, lon]) => ({ x: lon * 10, y: 100 - lat * 10 }) }
+  const bounds = projectWindBounds(map, [2.125, 3.05, 5.125, 12])
+  const clip = intersectCanvasRects([0, 0, 120, 100], bounds)
+  const rects = []
+  const context = { beginPath() {}, rect: (...rect) => rects.push(rect), clip: rule => assert.equal(rule, 'evenodd') }
+  clipWindCanvas(context, clip)
+  assert.deepEqual(rects, [[21.25, 0, 30, 69.5]])
 })
 
 test('canvas clipping cuts through coarse cells and trails even when WRF is partly offscreen', () => {
@@ -116,4 +135,53 @@ test('background requests use low priority and only the active hour can paint', 
   target.value = null
   await settle()
   assert.equal(background.value, null)
+})
+
+
+const customWind = (time, id = 'custom-job', origin = cycle) => wrf(time, {
+  downscale_bounds: [117, 30, 119, 32], downscale_job_id: id, cycle: origin, forecast_revision: 'custom-r2',
+})
+const backgroundTarget = wind => wrfBackgroundTarget(wind, wrfWindDomain(wind), china)
+const exactGfs = (valid_time, requestedCycle, revision = 'gfs-r1') => ({ wind: { metadata: {
+  source_type: 'gfs', level: '100m AGL', valid_time, cycle: requestedCycle, forecast_revision: revision, frame_id: 'test-gfs',
+} } })
+
+test('custom background looks up the GFS input batch and its held hour even when the catalogue hides it', () => {
+  const wind = customWind('2026-12-07T09:20:00Z')
+  const requested = backgroundTarget(wind)
+  const selection = gfsBackgroundSelection(catalogue, requested, { forcing: true })
+  assert.deepEqual(selection, {
+    source: 'gfs', level: '100m AGL', cycle, forecastHour: 9, forecastMinutes: 540, mapRevision: 'gfs-r1',
+  })
+  assert.equal(gfsBackgroundSelection(catalogue, requested).validTime, '2026-12-07 09:00 UTC')
+  assert.equal(requested.key, backgroundTarget(customWind('2026-12-07T09:50:00Z')).key)
+  assert.notEqual(requested.key, backgroundTarget(customWind('2026-12-07T09:50:00Z', 'replacement')).key)
+  assert.equal(isGfsBackgroundFrame(exactGfs('2026-12-07T09:00:00Z', cycle), selection, requested), true)
+  assert.equal(isGfsBackgroundFrame(exactGfs('2026-12-07T09:00:00Z', cycle, 'gfs-r0'), selection, requested), false)
+  assert.equal(isGfsBackgroundFrame(exactGfs('2026-12-07T09:00:00Z', '2026-12-07 06:00 UTC'), selection, requested), false)
+  assert.equal(isGfsBackgroundFrame(exactGfs('2026-12-07T10:00:00Z', cycle), selection, requested), false)
+})
+
+test('missing exact custom input falls back only to a GFS frame at the same relevant hour', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const requested = backgroundTarget(customWind('2026-12-07T10:20:00Z', 'custom-job', '2026-12-07 06:00 UTC'))
+  const target = shallowRef(requested)
+  const queried = []
+  const background = scope.run(() => useWrfWindBackground(target, {
+    requestTimes: async () => catalogue,
+    requestFrame: async selection => {
+      queried.push(selection)
+      if (selection.cycle === requested.forcingCycle) {
+        throw Object.assign(new Error('Missing batch'), { response: { status: 404 } })
+      }
+      return exactGfs('2026-12-07T10:00:00Z', cycle)
+    },
+  }))
+  t.mock.timers.tick(120)
+  for (let i = 0; i < 10; i++) await nextTick()
+  assert.deepEqual(queried.map(candidate => [candidate.cycle, candidate.forecastHour]), [[requested.forcingCycle, 4], [cycle, 10]])
+  assert.equal(background.value.status, 'ready')
+  assert.equal(background.value.fields.wind.metadata.cycle, cycle)
 })

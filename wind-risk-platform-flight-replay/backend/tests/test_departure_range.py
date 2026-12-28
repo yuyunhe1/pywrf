@@ -141,20 +141,88 @@ def test_workflow_prefers_later_calm_departure_and_never_leaves_range(monkeypatc
     assert published[-1]['range_comparison_complete'] is True
 
 
-def test_peak_band_exactly_one_chooses_shorter_and_lower_reference_invalidates_old():
-    q, data, published, reports = req(), native(), [], []
-    low = checked_plan(q, data, [q.start, (.03,.01), q.end])
-    short = checked_plan(q, data, [q.start, q.end])
-    low['max_contact_wind_speed_mps'] = 2.
-    short['max_contact_wind_speed_mps'] = 3.
-    with planning_scope(monotonic()+5, Event()):
+def test_minimum_peak_is_default_and_peak_band_keeps_shorter_alternatives():
+    q = req(average_ground_speed_mps=100.)
+    data = native(lambda i, u, v: u.fill((3., 2., 1.999)[min(i, 2)]))
+    reports, published = [], []
+    straight = checked_plan(q, data)
+    detour_points = [q.start, (.03, .01), q.end]
+    calm = checked_plan(
+        q.model_copy(update={'departure_at': BASE + timedelta(minutes=10)}), data, detour_points,
+    )
+    calmer = checked_plan(
+        q.model_copy(update={'departure_at': BASE + timedelta(minutes=20)}), data, detour_points,
+    )
+    assert straight['distance_km'] < calm['distance_km']
+    assert straight['max_contact_wind_speed_mps'] == calm['max_contact_wind_speed_mps'] + 1.
+
+    with planning_scope(monotonic() + 5, Event()):
         work = DepartureRangeWorkflow(q, data, reports.append, published.append, now=lambda: BASE)
-        work.register(low); work.register(short)
-        assert published[-1]['points'] == short['points']
-        lower = {**low, 'departure_at': (BASE+timedelta(minutes=1)).isoformat(), 'max_contact_wind_speed_mps': 1.999}
-        work.register(lower)
-        assert published[-1]['points'] == low['points']
-        assert published[-1]['max_contact_wind_speed_mps'] <= published[-1]['min_verified_peak_mps']+1.
+        work.register(calm)
+        work.register(straight)
+        assert published[-1]['points'] == calm['points']
+        assert [card['plan']['points'] for card in reports[-1]['recommendations']] == [calm['points'], straight['points']]
+
+        work.register(calmer)
+        assert published[-1]['departure_at'] == calmer['departure_at']
+        assert published[-1]['min_verified_peak_mps'] == calmer['max_contact_wind_speed_mps']
+        cards = reports[-1]['recommendations']
+        assert len(cards) == 1
+        assert cards[0]['recommended_departure_at'] == calmer['departure_at']
+
+
+@pytest.mark.parametrize('compare_before_drawing', [False, True])
+def test_polling_keeps_calmest_candidate_first_and_resolves_equal_peaks_by_distance(
+    monkeypatch, compare_before_drawing,
+):
+    from app import recommendations
+    from app.recommendations import RecommendationJobManager
+
+    monkeypatch.setattr(module, '_current_utc', lambda: BASE)
+    monkeypatch.setattr(recommendations, '_current_utc', lambda: BASE)
+    q = req(average_ground_speed_mps=100., compare_before_drawing=compare_before_drawing)
+    data = native(lambda i, u, v: u.fill(3. if i == 0 else 2.))
+    alternatives = [
+        checked_plan(q, data, [q.start, (.03, offset), q.end])
+        for offset in (.001, .003, .005)
+    ]
+    longer, shorter = [
+        checked_plan(
+            q.model_copy(update={'departure_at': BASE + timedelta(minutes=minutes)}),
+            data, [q.start, (.03, offset), q.end],
+        )
+        for minutes, offset in ((10, .018), (20, .012))
+    ]
+    assert alternatives[-1]['distance_km'] < shorter['distance_km'] < longer['distance_km']
+    assert longer['max_contact_wind_speed_mps'] == shorter['max_contact_wind_speed_mps'] == 2.
+
+    def register_verified_routes(work):
+        for route in [*alternatives, longer, shorter]:
+            work.register(route)
+        work.refresh(final=True)
+        return work.best
+
+    # Exercise the real manager publication and poll response without an
+    # unrelated search heuristic deciding which routes reach the verifier.
+    monkeypatch.setattr(DepartureRangeWorkflow, 'run', register_verified_routes)
+    manager = RecommendationJobManager(workers=1, timeout_seconds=8)
+    try:
+        initial = manager.submit_workflow(q, data)
+        job_id = initial['job_id']
+        manager.jobs[job_id].future.result(timeout=7)
+        for _ in range(2):
+            state = manager.snapshot(job_id)
+            assert state['status'] == 'completed', state
+            result = state['result']
+            cards = state['workflow']['recommendations']
+            assert [card['plan']['points'] for card in cards] == [
+                shorter['points'], alternatives[0]['points'], alternatives[1]['points'],
+            ]
+            assert result['points'] == cards[0]['plan']['points']
+            assert result['max_contact_wind_speed_mps'] == cards[0]['max_contact_wind_speed_mps'] == 2.
+            assert result['departure_at'] == cards[0]['recommended_departure_at'] == shorter['departure_at']
+    finally:
+        manager.shutdown()
 
 
 def test_native_missing_frame_is_not_interpolated_or_advertised_as_a_window():

@@ -90,7 +90,12 @@ export const createWindSpeedCanvasLayer = (windSpeed, options = {}) => {
       const context = this.canvas.getContext('2d')
       context.setTransform(ratio, 0, 0, ratio, 0, 0)
       context.clearRect(0, 0, size.x, size.y)
-      if (this.options.excludeBounds) {
+      const includeBounds = this.options.includeBounds
+      if (includeBounds) {
+        const area = intersectCanvasRects([0, 0, size.x, size.y], projectWindBounds(this.map, includeBounds))
+        if (!area) return
+        clipWindCanvas(context, area)
+      } else if (this.options.excludeBounds) {
         const area = [0, 0, size.x, size.y]
         const hole = intersectCanvasRects(area, projectWindBounds(this.map, this.options.excludeBounds))
         if (hole && hole.every((value, i) => value === area[i])) return
@@ -103,7 +108,10 @@ export const createWindSpeedCanvasLayer = (windSpeed, options = {}) => {
     drawVisibleCells(context, topLeft) {
       const { nx, ny, lo1, la1, dx, dy } = this.windSpeed.header
       const bounds = this.map.getBounds()
-      const cells = windGridWindow(this.windSpeed.header, [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()])
+      const viewport = [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()]
+      const visible = this.options.includeBounds ? intersectCanvasRects(viewport, this.options.includeBounds) : viewport
+      if (!visible) return
+      const cells = windGridWindow(this.windSpeed.header, visible)
       if (!cells) return
       const { westEdge, northEdge, colStart, colEnd, rowStart, rowEnd } = cells
       // Both paint passes share the same projected grid. Projecting every

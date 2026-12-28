@@ -565,6 +565,8 @@ def get_grid(cycle: str, forecast_hour: float, level: str, bbox) -> WindGrid:
 
 
 def _record_grid(record, level, bbox):
+    from .forecast_retention import pin
+    lease = pin('wrf', record.get('cycle'))
     path = ensure_cache_file(record['path'])
     stat = path.stat()
     revision = (str(cache_dir().resolve()), stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns,
@@ -574,6 +576,8 @@ def _record_grid(record, level, bbox):
 
 def get_local_grid(record: dict, level: str) -> WindGrid:
     """Read an already published local file, without any network download."""
+    from .forecast_retention import pin
+    lease = pin('wrf', record.get('cycle'))
     path = cache_dir() / record['path']
     stat = path.stat()
     revision = (str(cache_dir().resolve()), stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns,

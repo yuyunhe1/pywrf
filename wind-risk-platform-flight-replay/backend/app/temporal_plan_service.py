@@ -135,18 +135,23 @@ def compute_temporal_plan(request, dataset, bbox, max_grid_cells, publish=None, 
         return empty("resource_limit", str(exc))
     diagnostics["weather_loading_mode"] = weather.loading_mode
     diagnostics["full_field_load_seconds"] = weather.stats["full_field_load_seconds"]
-    if (parent and getattr(request, 'compare_before_drawing', False) and specified_deadline is not None
+    schedule = parent.specified_schedule if parent else None
+    if (parent and (schedule or getattr(request, 'compare_before_drawing', False)) and specified_deadline is not None
             and parent.progress is not None):
         flight = earliest - departure
         estimate = forecast_search_seconds(weather, departure, flight, flight * weather.speed / 1000)
         parent.progress(dict(estimated_search_seconds=estimate,
                              preparation_seconds=diagnostics['full_field_load_seconds']))
+        if schedule:
+            specified_deadline = schedule.deadline
     if integer_setting("ROUTE_PLAN_SEARCH_FULL_DOMAIN", 1):
         grid = weather.grid
         bbox = [float(min(grid.lons)), float(min(grid.lats)), float(max(grid.lons)), float(max(grid.lats))]
     try:
         planner_class = ParallelPlanner if integer_setting("ROUTE_PLAN_DIRECTION_PROCESSES", 2) == 2 else SegmentedPlanner
         planner = planner_class(weather, request.start, request.end, bbox, max_grid_cells)
+        if schedule:
+            planner.deep_search_at = schedule.deep_search_at
     except ValueError as exc:
         return empty("data_insufficient", str(exc))
 

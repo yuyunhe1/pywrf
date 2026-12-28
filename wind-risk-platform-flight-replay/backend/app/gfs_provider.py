@@ -663,6 +663,8 @@ def _get_grid_cached(
     bbox: tuple[float, float, float, float] | None,
 ) -> WindGrid:
     """Read one existing GFS file and return a normalized regular wind grid."""
+    from .forecast_retention import pin
+    lease = pin('gfs', cycle)
     return _read_grid_file(find_file(cycle, forecast_hour), level, bbox)
 
 

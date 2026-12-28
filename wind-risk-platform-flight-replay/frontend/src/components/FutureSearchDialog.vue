@@ -30,14 +30,14 @@ const decide = choice => { if (props.offer.choice === null) emit('decide', choic
           <circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>
         </svg>
       </span>
-      <h2 id="future-search-title">继续搜索未来起飞时刻？</h2>
+      <h2 id="future-search-title">{{ offer.windLimited ? '指定时刻风场风速过大' : '继续搜索未来起飞时刻？' }}</h2>
     </header>
     <div class="future-search-time">
       <span>指定起飞</span>
       <time :datetime="offer.departureAt">{{ formatDepartureTime(offer.departureAt) }}</time>
       <span class="future-search-zone">北京时间</span>
     </div>
-    <p id="future-search-reason" class="future-search-reason">{{ offer.reason }}</p>
+    <p id="future-search-reason" class="future-search-reason">{{ offer.windLimited ? '是否继续搜索未来时刻的可行航线？' : offer.reason }}</p>
     <p v-if="offer.error" class="future-search-error" role="alert">{{ offer.error }}</p>
     <footer class="future-search-actions">
       <button ref="decline" type="button" class="future-search-decline" :aria-disabled="offer.choice !== null" @click="decide(false)">

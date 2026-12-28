@@ -62,6 +62,26 @@ export const acceptMapCatalogue = (source, data) => {
   }
 }
 export const getGfsDownloadStatus = () => api.get('/gfs/download-status').then(({ data }) => data)
+export const getDownscaleOptions = signal =>
+  api.get('/downscale/options', { signal, timeout: 12000 }).then(({ data }) => data)
+export const createDownscaleJob = (payload, signal) =>
+  api.post('/downscale/jobs', payload, { signal, timeout: 20000 }).then(({ data }) => data)
+export const getDownscaleJob = (id, signal) =>
+  api.get(`/downscale/jobs/${encodeURIComponent(id)}`, { signal, timeout: 12000 }).then(({ data }) => data)
+const downscaleUrl = id => `/downscale/jobs/${encodeURIComponent(id)}`
+export const getDownscaleTimes = (id, signal) =>
+  api.get(`${downscaleUrl(id)}/times`, { signal }).then(({ data }) => data)
+export const getDownscaleFrame = async (id, selected, signal) => {
+  const params = { ...weatherTimeParams(selected), level: selected.level }
+  const key = `downscale:${id}:${selected.mapRevision}:${JSON.stringify(params)}`
+  const [frame] = await binaryWeatherRequest(key, `${downscaleUrl(id)}/frame`, params, signal)
+  const fields = windFrameFields(frame)
+  if (!fields || frame.metadata.downscale_job_id !== id || frame.metadata.forecast_revision !== selected.mapRevision
+    || frame.metadata.forecast_minutes !== selected.forecastMinutes || frame.metadata.level !== selected.level) {
+    throw Error('自定义风场与所选时刻或高度不一致，请重新加载。')
+  }
+  return fields
+}
 const routeEvaluation = (route, configuration, kind, signal) => {
   const transient = typeof route === 'object' && route.ephemeral
   const payload = transient ? { ...route.weather_selection, points: route.points, level: route.level, name: route.name,

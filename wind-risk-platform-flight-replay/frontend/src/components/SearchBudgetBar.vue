@@ -16,14 +16,19 @@ watch(() => props.budget, budget => {
 onUnmounted(() => clearInterval(timer))
 const fraction = computed(() => meter.value.fraction)
 const percent = computed(() => Math.floor(fraction.value * 1000) / 10)
-const timeLabel = computed(() => meter.value.detail || (meter.value.seconds == null ? '请稍候' :
-  props.budget.complete ? '已完成' : props.budget.comparisonEnds != null ? `剩余 ${meter.value.seconds} 秒` : `预计还需 ${meter.value.seconds} 秒`))
+const timeLabel = computed(() => {
+  const { detail, seconds, deep } = meter.value
+  if (detail) return detail
+  if (props.budget.complete) return '已完成'
+  if (seconds == null) return props.budget.range ? '请稍候' : ''
+  return deep || props.budget.comparisonEnds != null ? `剩余 ${seconds} 秒` : `预计还需 ${seconds} 秒`
+})
 </script>
 
 <template>
-  <div class="search-budget" role="progressbar" aria-label="航线规划进度"
+  <div class="search-budget" :class="{ 'is-deep-search': meter.deep }" role="progressbar" aria-label="航线规划进度"
     aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percent"
-    :aria-valuetext="`${meter.label}，${timeLabel}，${percent}%`">
+    :aria-valuetext="[meter.label, timeLabel, `${percent}%`].filter(Boolean).join('，')">
     <span class="budget-label"><WorkspaceIcon name="flight-time" />{{ meter.label }}</span>
     <span class="budget-time">{{ timeLabel }}</span>
     <strong class="budget-percent">{{ percent > 0 && percent < 100 ? percent.toFixed(1) : percent }}<span>%</span></strong>
@@ -77,6 +82,10 @@ const timeLabel = computed(() => meter.value.detail || (meter.value.seconds == n
 @keyframes budget-sweep { 0% { transform: translateX(-100%); } 75%, 100% { transform: translateX(100%); } }
 /* The two panels can resize independently. Adapt to the space left by the
    legend, even when the browser window itself is wide. */
+@container search-budget (max-width: 400px) {
+  .is-deep-search .budget-label { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+  .is-deep-search .budget-label .workspace-icon { display: none; }
+}
 @container search-budget (max-width: 334px) {
   .search-budget { padding: 9px 10px 10px; gap: 7px 8px; grid-template-columns: minmax(0, 1fr) auto 56px; }
   .budget-label { font-size: 13px; }

@@ -12,6 +12,10 @@ if exist "%~dp0..\..\data\platform_gateway\enabled" if not defined PLATFORM_NODE
 
 cd /d "%~dp0"
 if not defined BACKEND_PORT set "BACKEND_PORT=8001"
+if not defined FORECAST_CACHE_CLEANUP set "FORECAST_CACHE_CLEANUP=1"
+if not defined FORECAST_CACHE_RETENTION_HOURS set "FORECAST_CACHE_RETENTION_HOURS=24"
+if not defined FORECAST_CACHE_CLEANUP_INTERVAL_SECONDS set "FORECAST_CACHE_CLEANUP_INTERVAL_SECONDS=3600"
+if not defined FORECAST_DISK_RESERVE_GIB set "FORECAST_DISK_RESERVE_GIB=10"
 
 rem Disable development reload for a stable background/public demonstration.
 if not defined BACKEND_RELOAD set "BACKEND_RELOAD=1"

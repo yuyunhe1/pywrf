@@ -17,7 +17,8 @@ import FlightReplayControls from './components/FlightReplayControls.vue'
 import CustomRouteDrawingControls from './components/CustomRouteDrawingControls.vue'
 import DepartureRangeDialog from './components/DepartureRangeDialog.vue'
 import FutureSearchDialog from './components/FutureSearchDialog.vue'
-import { getFlightProfile, getReplayWind, getReplayWindFrames, getV3Snapshot } from './api'
+import { useDownscaleView } from './utils/useDownscaleView.js'
+import { getDownscaleTimes, getDownscaleFrame, getFlightProfile, getReplayWind, getReplayWindFrames, getV3Snapshot } from './api'
 import { createFlightReplayController, flightPosition, fromBeijingInput, toBeijingInput, formatReplayTime, interpolateWindFrames, PARTICLE_MAP_UPDATE_INTERVAL_SECONDS, NATIVE_WRF_TIME_MODEL } from './utils/flightReplay'
 import { chooseWrfTime, wrfPollDelay } from './utils/wrfUpdates.js'
 import { chooseGfsTime, gfsPollDelay } from './utils/gfsUpdates.js'
@@ -39,10 +40,15 @@ const emit = defineEmits(['sign-out'])
 const workspace = useWorkspaceLayout()
 const { panels, compact, insets, resizing } = workspace
 const controlTab = ref('weather')
+const downscalePick = shallowRef(null)
 const controlPanelTitles = { weather: '风场可视化', specified: '指定时间航线规划', recommended: '起飞时间推荐', history: '历史航线回放' }
 const showWindOverview = computed(() => controlTab.value === 'weather')
 const settingsOpen = ref(false)
 const switchControlTab = tab => {
+  if (tab !== 'weather') {
+    downscalePick.value = null
+    downscale.exit()
+  }
   controlTab.value = tab
   workspace.open('left')
 }
@@ -53,10 +59,19 @@ const layoutStyle = computed(() => ({ '--map-left': `${insets.value.left}px`, '-
 const options = reactive({ cycles: [], forecast_hours: [], valid_times: [], levels: [], source: '' })
 const DEFAULT_LOOKAHEAD_HOURS = 3
 const selection = reactive({ source: 'gfs', cycle: '', forecastHour: DEFAULT_LOOKAHEAD_HOURS, validTime: '', level: '100m AGL' })
+const downscale = useDownscaleView({
+  times: getDownscaleTimes, frame: getDownscaleFrame,
+  onError: reason => showTemporaryError(apiErrorMessage(reason)),
+  onSource: source => { selection.source = source },
+})
+const { job: downscaleJob, fields: downscaleFields, loading: downscaleLoading } = downscale
+const panelSelection = computed(() => downscaleJob.value ? downscale.selection : selection)
+const panelOptions = computed(() => downscaleJob.value ? downscale.options.value : options)
 const mapCatalogue = createMapCatalogueLoader(getTimes)
 const selectedMap = computed(() => mapSelection(selection, options))
 const selectedMapKey = computed(() => JSON.stringify(selectedMap.value))
 const layers = reactive({ heatmap: false, velocity: true, route: true, mutation: false })
+const mapLayers = computed(() => downscaleJob.value ? { ...layers, route: false } : layers)
 const thresholds = reactive({ safe: 1.5, notice: 3.3, warning: 5.4, danger: 7.9, max_route_wind_speed_mps: 7.9, maxHorizontalWindShear: 5.4 })
 const flightSettings = reactive({ averageGroundSpeedMps: 50 })
 const temporalPlanningEnabled = ref(false)
@@ -149,30 +164,30 @@ const displayAnalysis = computed(() => recommendationPreviewProfile.value?.analy
   && !planningPublished.value ? undefined : planningDemo.value.active
   ? planningDemo.value.profile?.analysis : flightMode.value ? flightReplay.value.result?.analysis : analysis.value))
 const paintedSnapshot = shallowRef(null)
-const displayWind = computed(() => recommendationPreviewMap.value?.wind || (planningDemo.value.active
+const displayWind = computed(() => downscaleJob.value ? downscaleFields.value?.wind : recommendationPreviewMap.value?.wind || (planningDemo.value.active
   ? planningDemo.value.mapWind || paintedSnapshot.value?.wind : flightMode.value
   ? flightReplay.value.mapWind || (!flightReplay.value.error && !flightReplay.value.mapError ? paintedSnapshot.value?.wind : null)
   : wind.value ? paintedSnapshot.value?.wind : null))
-const displayHeatmap = computed(() => recommendationPreviewMap.value?.heatmap || (planningDemo.value.active
+const displayHeatmap = computed(() => downscaleJob.value ? downscaleFields.value?.heatmap : recommendationPreviewMap.value?.heatmap || (planningDemo.value.active
   ? planningDemo.value.mapHeatmap || paintedSnapshot.value?.heatmap : flightMode.value
   ? flightReplay.value.mapHeatmap || (!flightReplay.value.error && !flightReplay.value.mapError ? paintedSnapshot.value?.heatmap : null)
   : heatmap.value ? paintedSnapshot.value?.heatmap : null))
-const renderWind = computed(() => recommendationPreviewMap.value?.wind || (planningDemo.value.active
+const renderWind = computed(() => downscaleJob.value ? downscaleFields.value?.wind : recommendationPreviewMap.value?.wind || (planningDemo.value.active
   ? planningDemo.value.pendingMapWind || displayWind.value : flightMode.value
   ? flightReplay.value.pendingMapWind || displayWind.value : wind.value))
-const renderHeatmap = computed(() => recommendationPreviewMap.value?.heatmap || (planningDemo.value.active
+const renderHeatmap = computed(() => downscaleJob.value ? downscaleFields.value?.heatmap : recommendationPreviewMap.value?.heatmap || (planningDemo.value.active
   ? planningDemo.value.pendingMapHeatmap || displayHeatmap.value : flightMode.value
   ? flightReplay.value.pendingMapHeatmap || displayHeatmap.value : heatmap.value))
 const snapshotRenderKey = ref('')
 const renderedWindKey = ref('')
-const mapFrameKey = computed(() => recommendationPreviewMap.value
+const mapFrameKey = computed(() => downscaleJob.value ? downscale.key.value : recommendationPreviewMap.value
   ? `preview:${previewGeneration}:${recommendationPreviewMap.value.wind?.metadata.valid_time}`
   : planningDemo.value.active ? planningDemo.value.pendingMapKey || planningDemo.value.mapKey || snapshotRenderKey.value
     : flightMode.value ? flightReplay.value.pendingMapKey || flightReplay.value.mapKey || snapshotRenderKey.value : snapshotRenderKey.value)
 const windLoading = computed(() => planningDemo.value.loading || loading.value || !flightMode.value && Boolean(snapshotRenderKey.value)
   && snapshotRenderKey.value !== renderedWindKey.value && (layers.velocity || layers.heatmap))
 const windFrameReady = (key) => {
-  if (key !== mapFrameKey.value) return
+  if (downscaleJob.value || key !== mapFrameKey.value) return
   if (planningDemo.value.active) { demo.acknowledgeMap(key); return }
   renderedWindKey.value = key
   if (key === snapshotRenderKey.value && !flightMode.value && wind.value) {
@@ -182,6 +197,7 @@ const windFrameReady = (key) => {
   if (planningPublished.value && flightReplay.value.result) onDemoVisible?.()
 }
 const displayMetadata = computed(() => {
+  if (downscaleJob.value) return downscaleFields.value?.wind?.metadata
   if (recommendationPreviewMap.value?.wind?.metadata) return recommendationPreviewMap.value.wind.metadata
   if (planningDemo.value.active) return planningDemo.value.mapWind?.metadata || paintedSnapshot.value?.metadata
   if (!flightMode.value) return wind.value ? paintedSnapshot.value?.metadata : undefined
@@ -203,7 +219,7 @@ const analysisReplay = computed(() => recommendationPreviewProfile.value
     : flightReplay.value)
 const wind = shallowRef()
 const heatmap = shallowRef()
-const wrfDomain = computed(() => selection.source === 'wrf' && (layers.heatmap || layers.velocity)
+const wrfDomain = computed(() => (downscaleJob.value || selection.source === 'wrf') && (layers.heatmap || layers.velocity)
   ? wrfWindDomain(displayWind.value) : null)
 const gfsBackground = useWrfWindBackground(computed(() => {
   const domain = wrfDomain.value
@@ -374,12 +390,16 @@ const areaPresets = {
     { value: 'hk-mo-tw', label: '港澳台', bounds: [[20.8, 113.0], [26.8, 122.2]] },
   ],
   project: [
-    { value: 'wanzhi', label: '湾沚区', center: [31.13, 118.57], zoom: 11 },
+    { value: 'wanzhi', label: '湾沚区气象产业园', center: [31.13, 118.57], zoom: 11 },
   ],
 }
 const areaSelection = reactive({ province: '', region: '', project: '' })
 const mapViewport = shallowRef()
 const windOverviewArea = computed(() => {
+  if (downscaleJob.value) {
+    const { west, south, east, north } = downscaleJob.value.bounds
+    return { label: '自定义降尺度区域', bounds: [west, south, east, north] }
+  }
   const region = areaPresets.region.find(item => item.value === areaSelection.region)
   if (region) {
     const [[south, west], [north, east]] = region.bounds
@@ -601,6 +621,8 @@ const loadedWindMatchesSelection = () => {
 }
 
 const windOverviewState = computed(() => {
+  if (downscaleLoading.value) return 'loading'
+  if (downscaleJob.value) return downscale.current.value ? 'ready' : 'reload'
   if (windLoading.value || flightMode.value && flightReplay.value.mapLoading) return 'loading'
   if (flightMode.value || recommendationPreviewMap.value) return 'ready'
   if (!selectedMap.value && !fixedRouteSelection.value?.v3) return 'select'
@@ -745,6 +767,13 @@ const queryPoint = async ({ lon, lat, map }) => {
     const point = pointFromWindGrid(gfsBackground.value?.fields?.wind, lon, lat)
     if (point) showPointPopup({ ...point, source: 'gfs-background' }, lon, lat, map)
     else L.popup().setLatLng([lat, lon]).setContent('该位置暂无周边风场数据。').openOn(map)
+    return
+  }
+  if (downscaleJob.value) {
+    if (!downscale.current.value) return showTemporaryError('请选择时刻和高度并加载风场。')
+    const point = pointFromWindGrid(displayWind.value, lon, lat)
+    if (point) showPointPopup(point, lon, lat, map)
+    else showTemporaryError('此处暂无自定义风场数据。')
     return
   }
   const localPoint = loadedWindMatchesSelection() ? pointFromWindGrid(displayWind.value, lon, lat) : null
@@ -1556,9 +1585,38 @@ const scheduleAutomaticPlan = () => {
   }, 350)
 }
 
+function finishDownscalePick(point) {
+  const resume = downscalePick.value
+  if (!resume) return
+  downscalePick.value = null
+  if (compact.value) workspace.open('left')
+  resume(point)
+}
+
+function pickDownscaleCenter(resume) {
+  if (!resume) return finishDownscalePick()
+  pointRequestController?.abort()
+  mapRef.value?.closePopup()
+  picking.value = ''
+  downscalePick.value = resume
+  workspace.showMap()
+}
+
+watch(downscalePick, (resume, _, onCleanup) => {
+  if (!resume) return
+  const cancel = event => {
+    if (event.key !== 'Escape' || settingsOpen.value || event.defaultPrevented) return
+    event.preventDefault()
+    finishDownscalePick()
+  }
+  window.addEventListener('keydown', cancel)
+  onCleanup(() => window.removeEventListener('keydown', cancel))
+})
+
 const beginPicking = (kind) => { picking.value = kind; workspace.showMap() }
 
 const handleMapClick = (payload) => {
+  if (downscaleJob.value) return queryPoint(payload)
   if (customDrawing.value.active) return
   if (picking.value) {
     planner[`${picking.value}Text`] = `${payload.lon.toFixed(5)}, ${payload.lat.toFixed(5)}`
@@ -1665,7 +1723,26 @@ const removeRoute = async (id) => {
   if (activeRouteId.value === id) activeRouteId.value = ''
 }
 
+const reloadDisplayedWind = () => downscaleJob.value ? downscale.load() : loadWindField()
+const showDownscaleWind = async job => {
+  if (!showWindOverview.value) return
+  if (planner.planning || customDrawing.value.active || planningDemo.value.active) {
+    showTemporaryError('请先完成当前航线任务，再查看自定义风场。')
+    return
+  }
+  replay.pause()
+  mapRef.value?.closePopup()
+  pointRequestController?.abort()
+  if (!await downscale.open(job, selection.level) || downscaleJob.value?.job_id !== job.job_id) return
+  const { west, south, east, north } = job.bounds
+  for (const key of Object.keys(areaSelection)) areaSelection[key] = ''
+  workspace.showMap()
+  await nextTick()
+  if (downscaleJob.value?.job_id === job.job_id) mapRef.value?.focusArea({ bounds: [[south, west], [north, east]], maxZoom: 13 })
+}
+
 const useZoomDefaultLayer = async (zoom) => {
+  if (downscaleJob.value || downscalePick.value) return
   if (fixedRouteSelection.value || customDrawing.value.active || planner.planning || planningDemo.value.active) return
   if (zoom < ZOOM_AVERAGE_LAYER || !options.levels.includes(AVERAGE_LAYER) || selection.level === AVERAGE_LAYER) return
   selection.level = AVERAGE_LAYER
@@ -1764,6 +1841,7 @@ watch(() => [selection.source, selection.validTime, selection.level], () => {
 }, { flush:'sync' })
 
 watch(() => selection.source, async (source) => {
+  downscale.exit()
   timesGeneration += 1
   mapCatalogue.cancel()
   stopWrfPolling()
@@ -1910,6 +1988,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  downscale.exit()
   mapCatalogue.cancel()
   clearTimeout(errorTimer)
   rangePrompt.cancel()
@@ -1947,7 +2026,8 @@ onBeforeUnmount(() => {
     <WorkspacePanel side="left" :title="controlPanelTitles[controlTab] || '飞行任务'" :width="panels.leftWidth" :visible="panels.leftOpen" :compact="compact"
       @toggle="panels.leftOpen ? workspace.close('left') : workspace.open('left')">
       <ControlPanel ref="controlPanelRef" v-model:settings-open="settingsOpen" :active-tab="controlTab"
-        :native-level="fixedRouteSelection?.v3 ? fixedRouteSelection.level : ''" :replay-active="flightMode" :planning-weather-ready="Boolean(selectedMap)" :options="options" :selection="selection" :layers="layers" :thresholds="thresholds" :flight-settings="flightSettings" :planner="planner" :saved-routes="savedRoutes" :area-selection="areaSelection" :area-presets="areaPresets" :loading="windLoading" :picking="picking" :drawing-active="customDrawing.active" :drawing-saving="customDrawing.saving" :saved-current="Boolean(savedCurrent)" :saving-route="savingRoute" :save-error="saveError" :planning-status="planningStatus" :recommendation-baseline="recommendationBaseline" :recommendation-range="recommendationRange" :planning-entry="planningEntry" :detour-segment="detourSegment" :max-detour-percent="maxDetourPercent" :recommending="recommending" :previewing-recommendation="Boolean(recommendationPreview)" @detour-segment="detourSegment = $event" @detour-limit="maxDetourPercent = $event" @recommend-detour="runDetourRecommendation" @cancel-recommendation="stopRecommendation" @export-route="exportCurrentRoute" @notice="showTemporaryError" @draw-custom-route="beginCustomDrawing" @recommend-range="rangePrompt.open('replan')" @reload="loadWindField" @clear-route="clearRoute" @pick-start="beginPicking('start')" @pick-end="beginPicking('end')" @plan-route="runPlan" @cancel-plan="stopPlanning" @save-route="persistRoute" @load-routes="refreshRoutes" @delete-route="removeRoute" @focus-area="focusArea" @import-route-file="importRouteFile" />
+        :downscale-viewport="mapViewport" @pick-downscale-center="pickDownscaleCenter" :active-downscale="downscaleJob" @view-downscale="showDownscaleWind" @exit-downscale="downscale.exit()"
+        :native-level="!downscaleJob && fixedRouteSelection?.v3 ? fixedRouteSelection.level : ''" :replay-active="!downscaleJob && flightMode" :planning-weather-ready="Boolean(selectedMap)" :options="panelOptions" :selection="panelSelection" :layers="layers" :thresholds="thresholds" :flight-settings="flightSettings" :planner="planner" :saved-routes="savedRoutes" :area-selection="areaSelection" :area-presets="areaPresets" :loading="downscaleLoading || (!downscaleJob && windLoading)" :picking="picking" :drawing-active="customDrawing.active" :drawing-saving="customDrawing.saving" :saved-current="Boolean(savedCurrent)" :saving-route="savingRoute" :save-error="saveError" :planning-status="planningStatus" :recommendation-baseline="recommendationBaseline" :recommendation-range="recommendationRange" :planning-entry="planningEntry" :detour-segment="detourSegment" :max-detour-percent="maxDetourPercent" :recommending="recommending" :previewing-recommendation="Boolean(recommendationPreview)" @detour-segment="detourSegment = $event" @detour-limit="maxDetourPercent = $event" @recommend-detour="runDetourRecommendation" @cancel-recommendation="stopRecommendation" @export-route="exportCurrentRoute" @notice="showTemporaryError" @draw-custom-route="beginCustomDrawing" @recommend-range="rangePrompt.open('replan')" @reload="reloadDisplayedWind" @clear-route="clearRoute" @pick-start="beginPicking('start')" @pick-end="beginPicking('end')" @plan-route="runPlan" @cancel-plan="stopPlanning" @save-route="persistRoute" @load-routes="refreshRoutes" @delete-route="removeRoute" @focus-area="focusArea" @import-route-file="importRouteFile" />
     </WorkspacePanel>
     <WorkspacePanel side="right" :title="showWindOverview ? '区域风场概况' : '通航决策'"
       :toggle-notice="visiblePlanningCandidates.length ? `候选航线 ${visiblePlanningCandidates.length}` : undefined"
@@ -1960,8 +2040,10 @@ onBeforeUnmount(() => {
         :selected-planning-candidate="candidatePreview?.id" @planning-candidate-select="selectPlanningCandidate"
         :metadata="displayMetadata" :analysis="displayAnalysis" :thresholds="thresholds" :departure-windows="departureWindows" :replay="analysisReplay" :recommendation="recommendation" :recommendation-preview="recommendationPreview?.id" :recommendation-selected="rangeSelection.selectedId" :recommendation-pending="rangeSelection.pendingId" :adopting-recommendation="adoptingRecommendation" :recommending="recommending || planner.planning" @recommendation-preview="previewRecommendation" @recommendation-select="selectRangeRecommendation" @recommendation-adopt="adoptRecommendation" @recommendation-close="closeRecommendationPreview" @recommendation-cancel="stopRecommendation" :playhead-sample-index="aircraftPosition?.sampleIndex" :selected-sample-index="selectedRouteSampleIndex" @sample-select="selectRouteSample" @departure-select="chooseDeparture" @depart-now="chooseCurrentDeparture" @window-cancel="departureEvaluator.stop()" />
     </WorkspacePanel>
-    <WindMap ref="mapRef" :candidate-preview="candidatePreview" :search-budget="searchBudget"
-      :recommendations="recommendation?.mode === 'departure_range' ? undefined : recommendation?.recommendations" :recommendation-preview="Boolean(recommendationPreview)" :detour-endpoints="detourEndpoints" :search-progress="null" :planning-points="planningDemo.active ? planningDemo.points : undefined" :layout-insets="insets" :dock-height="dockHeight" :wind="renderWind" :heatmap="renderHeatmap" :wrf-domain="wrfDomain" :gfs-background="gfsBackground" :frame-key="mapFrameKey" @wind-frame-ready="windFrameReady" @view-change="mapViewport = $event" :metadata="displayMetadata" :layers="layers" :thresholds="thresholds" :analysis="displayAnalysis" :planner="planner" :flight-mode="flightMode" :flight-profile="planningDemo.active ? planningDemo.profile : flightReplay.result" :aircraft-position="aircraftPosition" :selected-sample-index="selectedRouteSampleIndex" :custom-drawing="customDrawing" @drawing-point-add="drawing.add($event)" @drawing-point-move="drawing.move($event.index, $event)" @point-click="handleMapClick" @route-created="runRouteAnalysis" @zoom-changed="useZoomDefaultLayer" />
+    <WindMap ref="mapRef" :picking-center="Boolean(downscalePick)" @center-picked="finishDownscalePick"
+      :required-waypoints="controlTab === 'recommended' && planningEntry === 'recommended' ? recommendationRange.requiredWaypoints : undefined"
+      :candidate-preview="candidatePreview" :search-budget="searchBudget"
+      :recommendations="recommendation?.mode === 'departure_range' ? undefined : recommendation?.recommendations" :recommendation-preview="Boolean(recommendationPreview)" :detour-endpoints="detourEndpoints" :search-progress="null" :planning-points="planningDemo.active ? planningDemo.points : undefined" :layout-insets="insets" :dock-height="dockHeight" :wind="renderWind" :heatmap="renderHeatmap" :wrf-domain="wrfDomain" :gfs-background="gfsBackground" :frame-key="mapFrameKey" @wind-frame-ready="windFrameReady" @view-change="mapViewport = $event" :metadata="displayMetadata" :layers="mapLayers" :thresholds="thresholds" :analysis="displayAnalysis" :planner="planner" :flight-mode="!downscaleJob && flightMode" :flight-profile="planningDemo.active ? planningDemo.profile : flightReplay.result" :aircraft-position="downscaleJob ? null : aircraftPosition" :selected-sample-index="selectedRouteSampleIndex" :custom-drawing="customDrawing" @drawing-point-add="drawing.add($event)" @drawing-point-move="drawing.move($event.index, $event)" @point-click="handleMapClick" @route-created="runRouteAnalysis" @zoom-changed="useZoomDefaultLayer" />
     <div v-if="mapSearchFeedback" class="map-search-feedback"
       :class="{ 'has-candidate-tab': !panels.rightOpen && visiblePlanningCandidates.length }">
       <div class="map-search-card">
@@ -1972,7 +2054,7 @@ onBeforeUnmount(() => {
     <div ref="dockEl" class="map-dock" :style="replayDockStyle" :class="{ 'beside-wind-legend': layers.heatmap || layers.velocity, 'replay-dock': !customDrawing.active }">
       <CustomRouteDrawingControls  :draft="customDrawing" :selection="selection" :speed="flightSettings.averageGroundSpeedMps" @rename="drawing.rename($event)" @undo="drawing.undo()" @clear="drawing.clear()" @cancel="cancelCustomDrawing" @save="rangePrompt.open('drawing')" />
       <Transition name="replay-panel" :css="!searchBudget">
-        <FlightReplayControls v-if="!recommendationPreview && replayDockVisible" :replay="analysisReplay" @play="playFlight" @pause="replay.pause()" @seek="seekFlight($event)" @rate-change="replay.setRate($event)" @mode-change="setProfileMode" @retry="retryFlight()" />
+        <FlightReplayControls v-if="!downscaleJob && !recommendationPreview && replayDockVisible" :replay="analysisReplay" @play="playFlight" @pause="replay.pause()" @seek="seekFlight($event)" @rate-change="replay.setRate($event)" @mode-change="setProfileMode" @retry="retryFlight()" />
       </Transition>
     </div>
     <DepartureRangeDialog v-if="rangeDialogKind" :previous="recommendationRange" :options="options" :selection="selection"

@@ -573,7 +573,15 @@ var Windy = function(params) {
     statistics.particles = 0;
 
     let area, hole;
-    if (params.excludeBounds) {
+    if (params.includeBounds) {
+      area = intersectCanvasRects([0, 0, width, height], projectWindBounds(params.map, params.includeBounds));
+      if (!area) {
+        params.canvas.getContext('2d').clearRect(0, 0, width, height);
+        params.onFrameReady?.();
+        return;
+      }
+      bounds = [[area[0], area[1]], [area[2], area[3]]];
+    } else if (params.excludeBounds) {
       const gridBounds = windGridBounds(gridData[0]?.header);
       const viewport = [0, 0, width, height];
       if (gridBounds) area = intersectCanvasRects(viewport, projectWindBounds(params.map, gridBounds));

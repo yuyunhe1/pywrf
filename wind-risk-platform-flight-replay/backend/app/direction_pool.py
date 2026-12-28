@@ -90,6 +90,7 @@ def _direction_main(connection, cancel, role):
                                        loading_mode=message.get("weather_loading_mode", "full"))
             planner = Direction(weather, request.start, request.end, message["bbox"])
             planner.use_window_hints = message.get("use_window_hints", False)
+            planner.deep_search_at = message.get("deep_search_at")
             planner.algorithm, planner.accept = message["algorithm"], None
             planner.kernel = LocalKernel(planner.algorithm)
             planner.calibration_scores = {}
@@ -133,7 +134,8 @@ def _direction_main(connection, cancel, role):
                                 alive = False
                                 break
                         if not first_goal_sent and any(item["search_phase"] in
-                                ("distance_corridor", "timed_corridor", "forward_goal", "reverse_start")
+                                ("distance_corridor", "timed_corridor", "forward_goal", "reverse_start",
+                                 "deep_goal", "deep_corridor", "deep_connection")
                                 for item in planner.candidates):
                             # Send the first reached goal to the independent validator now.
                             # Later candidates still use the usual bounded IPC batches.

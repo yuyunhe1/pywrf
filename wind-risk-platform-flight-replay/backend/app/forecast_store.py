@@ -2,7 +2,7 @@
 
 Snapshotting copies bytes, not decoded weather. A cold NPZ/GRIB decode is
 explicitly accounted as a full-variable decode; subsequent slices use mmap.
-Products are content addressed and never overwritten or automatically removed.
+Products are content addressed and pinned for the lifetime of each lazy reader.
 """
 from __future__ import annotations
 
@@ -69,10 +69,10 @@ def store_dir():
         Path(__file__).resolve().parents[2] / "data" / "forecast_derived"))).resolve()
 
 
-def check_cache_space():
+def check_cache_space(incoming=0, directory=None):
     reserve=int(os.getenv("FORECAST_DISK_RESERVE_GIB","0"))
-    if reserve and shutil.disk_usage(store_dir()).free < reserve*1024**3:
-        raise OSError(f"预报派生缓存磁盘余量低于 {reserve} GiB，请清理已退役的缓存")
+    if reserve > 0 and shutil.disk_usage(directory or store_dir()).free < reserve*1024**3 + incoming:
+        raise OSError(f"预报缓存写入后磁盘余量不足 {reserve} GiB，暂缓写入")
 
 
 class IOStats:
@@ -124,7 +124,7 @@ def snapshot_file(path, stats):
                 return pinned, digest_value
         except (OSError, ValueError, KeyError, TypeError):
             pass
-        check_cache_space()
+        check_cache_space(stat.st_size)
         temporary = root / (uuid4().hex + ".tmp")
         began, digest = perf_counter(), hashlib.sha256()
         try:
@@ -307,7 +307,9 @@ def _wrf_header(path, require_native):
 
 def wrf_product(record, level, stats):
     from . import wrf_cache_provider as wrf
+    from .forecast_retention import pin
     from .wrf_native_schema import native_required
+    lease = pin('wrf', record.get('cycle'))
     path, digest = snapshot_file(wrf.cache_dir() / record["path"], stats)
     if record.get('sha256') and record['sha256'] != digest:
         raise ValueError('WRF 缓存哈希与已发布索引不一致')
@@ -315,12 +317,15 @@ def wrf_product(record, level, stats):
     normalized = wrf.AVERAGE_LAYER if level.lower() == wrf.AVERAGE_LAYER.lower() else wrf._level_index(levels, level)[0]
     grid = replace(template, level=normalized)
     product = Product(digest, level, "wrf", lambda: wrf._get_grid_cached.__wrapped__(str(path), level, None, (0, 0)), stats, grid, source_cells)
+    product.lease = lease
     product.descriptor = dict(source="wrf", path=str(path), digest=digest, source_cells=source_cells)
     return product.grid(), digest
 
 
 def gfs_product(item, level, stats, reference=None):
     from . import gfs_provider as gfs
+    from .forecast_retention import pin
+    lease = pin('gfs', item.cycle)
     # ecCodes/height interpolation can decode several pressure variables. Its
     # elapsed cost is measured, but do not invent a raw decoded-cell count.
     stats.values["full_decode_source_cells_known"] = False
@@ -330,6 +335,7 @@ def gfs_product(item, level, stats, reference=None):
                                                  forecast_hour=item.forecast_hour, cycle_bj=item.cycle_bj,
                                                  valid_time_bj=item.valid_time_bj)
     product = Product(digest, level, "gfs", lambda: gfs.get_frozen_grid(pinned, level), stats, meta)
+    product.lease = lease
     product.descriptor = dict(source="gfs", path=str(path), digest=digest)
     return product.grid(), digest
 

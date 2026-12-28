@@ -16,6 +16,19 @@ def matches(path, size, sha):
 
 
 async def synchronize_gfs(g,folder):
+    from app.forecast_retention import _enabled, _try_lock
+    if not _enabled():
+        return await _synchronize_gfs(g, folder, coordinated=False)
+    folder.mkdir(parents=True, exist_ok=True)
+    guard = _try_lock(folder/'.retention.lock', True)
+    if guard is None:
+        return
+    with guard:
+        return await _synchronize_gfs(g, folder, coordinated=True)
+
+
+async def _synchronize_gfs(g,folder,coordinated):
+    from app.forecast_store import check_cache_space
     manifest=await g.internal("server","GET","gfs")
     folder.mkdir(parents=True,exist_ok=True)
     index=folder/"published.json"
@@ -31,6 +44,9 @@ async def synchronize_gfs(g,folder):
     with tempfile.TemporaryDirectory(dir=folder) as staging:
         for cycle,rows in batches.items():
             if cycle < cutoff or not required.issubset(rows): continue
+            if coordinated and current and (datetime.strptime(cycle,'%Y%m%d%H').replace(tzinfo=timezone.utc)
+                    + timedelta(hours=max(rows)) < datetime.now(timezone.utc)):
+                continue
             files=[]
             for name,(size,sha) in rows.values():
                 if not re.fullmatch("[a-f0-9]{64}",sha): raise ValueError("GFS 文件哈希无效")
@@ -38,9 +54,11 @@ async def synchronize_gfs(g,folder):
                 files.append(relative)
                 target=folder/relative
                 if await asyncio.to_thread(matches,target,size,sha): continue
+                check_cache_space(size,folder)
                 await download(g,Path(staging)/name,target,name,size,sha)
             updated[cycle]=sorted(files)
-        updated={c:files for c,files in updated.items() if c >= cutoff}
+        if not coordinated:
+            updated={c:files for c,files in updated.items() if c >= cutoff}
         if updated!=current:
             tmp=Path(staging)/"published.json"
             tmp.write_text(json.dumps(updated,sort_keys=True),encoding="utf8")
@@ -48,6 +66,8 @@ async def synchronize_gfs(g,folder):
         # Also invalidate after a previous acknowledgement was lost, e.g. a
         # crash between atomic index publication and the API refresh.
         if updated or current: await g.internal("local","POST","refresh-gfs")
+        if coordinated:
+            return  # The local backend also checks saved routes and active readers.
         # Remove only verified mirror objects whose cycle is past retention.
         for path in folder.glob("*/*.grib2"):
             if not re.fullmatch(r"[a-f0-9]{64}", path.parent.name) or path.resolve().parent.parent != folder.resolve():

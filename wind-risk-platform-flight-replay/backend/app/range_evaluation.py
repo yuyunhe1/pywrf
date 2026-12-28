@@ -17,7 +17,7 @@ from .wind_time import held_vectors
 from .wrf_timeline import iso
 
 PEAK_MODEL = 'CLOSED_CELL_CONTACT_PEAK_V1'
-SELECTION_MODEL = 'PEAK_WIND_BAND_DISTANCE_V1'
+SELECTION_MODEL = 'MIN_PEAK_SHORT_ALTERNATIVES_V2'
 PEAK_TOLERANCE = 1.
 
 

@@ -61,7 +61,7 @@ $taskRuntime.frontend_stdout=$taskFrontendOut
 $taskRuntime.frontend_stderr=$taskFrontendErr
 $taskRuntime.frontend_started_at=(Get-Date).ToString('o')
 $taskRuntime.frontend_release=$taskRelease
-$taskRuntime | Add-Member -Force NoteProperty departure_range_selection_model 'PEAK_WIND_BAND_DISTANCE_V1'
+$taskRuntime | Add-Member -Force NoteProperty departure_range_selection_model 'MIN_PEAK_SHORT_ALTERNATIVES_V2'
 $taskRuntime | Add-Member -Force NoteProperty departure_range_peak_tolerance_mps 1
 $taskRuntime | Add-Member -Force NoteProperty departure_range_validation 'wind-risk-platform-flight-replay/backend/DEPARTURE_RANGE_VALIDATION.md'
 $taskRuntime | Add-Member -Force NoteProperty manual_browser_acceptance 'pending_user'
