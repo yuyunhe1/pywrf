@@ -66,6 +66,7 @@ def plan_route(
     rain_data=None,
     wind_shear_environment: WindShearEnvironment | None = None,
     heuristic_weight: float = 1.0,
+    static_edge=None,
 ) -> dict:
     """Find a safe 8-neighbour path; one requested level means altitude is constant."""
     start_node = (_nearest_index(grid.lats, start[1]), _nearest_index(grid.lons, start[0]))
@@ -106,19 +107,26 @@ def plan_route(
             nr, nc = row + direction[0], col + direction[1]
             if not (0 <= nr < len(grid.lats) and 0 <= nc < len(grid.lons)):
                 continue
-            edge_key = (row, col, nr, nc)
-            edge_cost = edge_cache.get(edge_key)
-            if edge_cost is None:
-                edge_cost = calculate_edge_cost(
-                    (row, col), (nr, nc), grid, terrain_data, rain_data,
-                    cost_config, wind_shear_environment,
-                )
-                edge_cache[edge_key] = edge_cost
-            if edge_cost.blocked or not np.isfinite(edge_cost.total_cost):
-                if edge_cost.reason == "horizontal_wind_shear":
-                    wind_shear_blocked_count += 1
-                continue
-            next_cost = cost + edge_cost.total_cost + _turn_cost(previous, direction)
+            if static_edge is not None:
+                weight, shear_block = static_edge((row, col), (nr, nc))
+                if weight == float('inf'):
+                    wind_shear_blocked_count += shear_block
+                    continue
+                next_cost = cost + weight + _turn_cost(previous, direction)
+            else:
+                edge_key = (row, col, nr, nc)
+                edge_cost = edge_cache.get(edge_key)
+                if edge_cost is None:
+                    edge_cost = calculate_edge_cost(
+                        (row, col), (nr, nc), grid, terrain_data, rain_data,
+                        cost_config, wind_shear_environment,
+                    )
+                    edge_cache[edge_key] = edge_cost
+                if edge_cost.blocked or not np.isfinite(edge_cost.total_cost):
+                    if edge_cost.reason == "horizontal_wind_shear":
+                        wind_shear_blocked_count += 1
+                    continue
+                next_cost = cost + edge_cost.total_cost + _turn_cost(previous, direction)
             next_state = (nr, nc, direction)
             if next_cost < best.get(next_state, float("inf")):
                 best[next_state] = next_cost

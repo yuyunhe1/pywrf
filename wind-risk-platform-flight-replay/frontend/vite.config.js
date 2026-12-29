@@ -4,6 +4,11 @@ import { createPlatformSession } from './scripts/platformSession.mjs'
 
 const session = createPlatformSession()
 const apiProxy = {
+  ...(process.env.FRAME_PLANNER_PORT ? {
+    '^/api/route/plan-frame$': {
+      target: `http://127.0.0.1:${process.env.FRAME_PLANNER_PORT}`, timeout: 65000, proxyTimeout: 65000, ...session.proxy,
+    },
+  } : {}),
   '/api': {
     target: `http://127.0.0.1:${process.env.BACKEND_PORT || 8001}`,
     ws: true, timeout: 7260000, proxyTimeout: 7260000, ...session.proxy,
@@ -33,11 +38,11 @@ export default defineConfig({
   },
   preview: {
     host: '0.0.0.0', port: Number(process.env.FRONTEND_PORT || 5174), strictPort: true,
-    allowedHosts: ['.trycloudflare.com'],
+    allowedHosts: ['.trycloudflare.com', 'www.yfzh.kdns.fr', 'yfzh.kdns.fr'],
     proxy: apiProxy,
   },
   server: {
-    allowedHosts: ['.trycloudflare.com'],
+    allowedHosts: ['.trycloudflare.com', 'www.yfzh.kdns.fr', 'yfzh.kdns.fr'],
     watch: { ignored: ['**/*.LICENSE.md', '**/public/licenses/**'] },
     port: Number(process.env.FRONTEND_PORT || 5174),
     strictPort: true,

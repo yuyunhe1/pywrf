@@ -131,7 +131,7 @@
   justify-content: space-between;
   gap: var(--form-row-gap);
 }
-#control-tabpanel-weather { grid-template-rows: minmax(160px, 1.15fr) minmax(224px, .85fr); }
+#control-tabpanel-weather { grid-template-rows: minmax(160px, 1.2fr) minmax(224px, .8fr); }
 .workspace .control-tab-panel > .region-location > .region-body { --form-row-gap: 7px; justify-content: safe center; }
 .wind-resolution { display: grid; gap: 3px; container-type: inline-size; }
 .wind-resolution > div { display: grid; grid-template-columns: 6.1em 4.2em 1fr; align-items: center; gap: 4px; padding: 4px 6px; border-left: 2px solid transparent; border-radius: 3px; color: #b7cdda; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }

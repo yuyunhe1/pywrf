@@ -49,7 +49,7 @@ const loadCharts = () => {
 
 const hasRoute = computed(() => Boolean(props.routeActive || props.replay?.active || props.analysis))
 const numberLabel = (value, digits = 2) => Number.isFinite(value) ? value.toFixed(digits) : '—'
-const flightDuration = computed(() => durationLabel(props.replay?.result?.flight_duration_seconds))
+const flightDuration = computed(() => durationLabel(props.replay?.result?.flight_duration_seconds ?? props.analysis?.flight_duration_seconds))
 const panelEl = ref()
 const windChartEl = ref()
 const shearChartEl = ref()

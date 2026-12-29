@@ -109,7 +109,7 @@ function setWindLimit({ target }, key) {
 }
 const editingDeparture = ref(false)
 function chooseDepartureMode(mode) {
-  if (mode === 'now') props.planner.departureMode = 'now'
+  if (mode === 'now' || mode === 'forecast') props.planner.departureMode = mode
   else if (mode === 'scheduled') editingDeparture.value = true
 }
 function confirmDeparture(value) {
@@ -525,14 +525,13 @@ defineExpose({ refreshJsonDialog })
               <strong>WRF 降尺度</strong><span>10 分钟</span><span>3 km</span>
             </div>
           </div>
-          <label>单时刻风场选择
+          <label>风场时刻选择
             <el-select v-model="selection.validTime" class="glass-select" popper-class="glass-select-popper" filterable
               clearable placeholder="请选择风场时刻" :disabled="!options.valid_times.length" @clear="handleValidTimeClear">
-              <el-option v-for="item in options.valid_times" :key="`${item.label}-${item.cycle}`" :label="item.label"
+              <el-option v-for="item in options.valid_times" :key="`${item.label}-${item.cycle}`" :label="item.label.replace('北京时间', '').trim()"
                 :value="item.label" />
             </el-select>
           </label>
-          <p v-if="replayActive" class="subtle" style="font-size: 12px; line-height: 1.6;">底图当前跟随飞行回放时间。点击“加载风场”可查看这里选择的单时刻剖面。</p>
           <div v-if="selection.source === 'wrf' && options.lookahead" class="subtle" role="status" style="margin-top: 8px; line-height: 1.6;">
             <template v-if="!options.lookahead.available">
               {{ options.lookahead.target_valid_time_bj }} 的 WRF 产物尚未就绪，每 10 分钟自动查询，当前显示已有数据。
@@ -631,6 +630,7 @@ defineExpose({ refreshJsonDialog })
         <div class="region-body" role="region" aria-label="起飞与规划" tabindex="0">
           <label>起飞时间（北京时间）<el-select :model-value="planner.departureMode" class="glass-select" popper-class="glass-select-popper"
             aria-label="规划起飞方式" @update:model-value="chooseDepartureMode">
+            <el-option value="forecast" :label="selection.validTime ? selection.validTime.slice(5, 16) : '请选择起飞时间'" />
             <el-option label="现在起飞" value="now" />
             <el-option label="选择未来起飞时间" value="scheduled" />
           </el-select></label>

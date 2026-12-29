@@ -220,6 +220,54 @@ class LPAStarPlanner:
         if abs(self.g_value(node) - self.rhs_value(node)) > EPSILON:
             self._insert_or_update(node)
 
+    def plan_static(self, edge):
+        """First LPA* pass on an immutable frame: g only decreases.
+
+        Only the newly improved predecessor can lower a successor's rhs.
+        Keep reopens (WA's heuristic may be inconsistent), and retain the
+        original predecessor tie-break and scalar checks for reconstruction.
+        Discard this planner after use; incremental repairs use plan() instead.
+        """
+        started = time.perf_counter()
+        queue = self.queue
+        estimates = {}
+        goal = self.goal
+        rows, cols = self.wind_field.u.shape
+        while queue:
+            checkpoint()
+            key, value, _, node = heapq.heappop(queue)
+            if value != self.rhs.get(node) or value >= self.g.get(node, inf):
+                continue
+            if not self._key_less((key, value), (self.g.get(goal, inf), self.g.get(goal, inf))):
+                break
+            self.g[node] = value
+            self.expanded_nodes += 1
+            if node == goal:
+                break
+            r, c = node
+            for dr, dc in NEIGHBOURS:
+                succ = r + dr, c + dc
+                if not (0 <= succ[0] < rows and 0 <= succ[1] < cols):
+                    continue
+                self.touched_nodes += 1
+                previous = self.rhs.get(succ, inf)
+                if previous <= value:
+                    continue
+                weight, shear_block = edge(node, succ)
+                self.wind_shear_blocked_count += shear_block
+                candidate = value + weight
+                if candidate >= previous - EPSILON:
+                    continue
+                self.rhs[succ] = candidate
+                if succ not in estimates:
+                    estimates[succ] = self.heuristic(succ)
+                heapq.heappush(queue, (candidate + estimates[succ], candidate, next(self.counter), succ))
+                self.queue_pushes += 1
+        path = self.node_path()
+        result = self.get_path(path)
+        result.planning_time_ms = round((time.perf_counter() - started) * 1000, 3)
+        return result, path
+
     def compute_shortest_path(self, max_iterations: int | None = None) -> int:
         """Repair inconsistent nodes until the goal is locally consistent."""
         iterations = 0
@@ -359,9 +407,10 @@ class LPAStarPlanner:
             cumulative_risk += edge.wind_speed_cost + edge.headwind_cost + edge.crosswind_cost + edge.terrain_cost + edge.rain_cost
         return path_length, total_cost, max_wind, max_rain, cumulative_risk
 
-    def get_path(self) -> LPAStarResult:
+    def get_path(self, path=None) -> LPAStarResult:
         start_time = time.perf_counter()
-        path = self.node_path()
+        if path is None:
+            path = self.node_path()
         coarse_path = self.simplify_path(path)
         elapsed_ms = (time.perf_counter() - start_time) * 1000
         path_length, total_cost, max_wind, max_rain, cumulative_risk = self.path_metrics(path)

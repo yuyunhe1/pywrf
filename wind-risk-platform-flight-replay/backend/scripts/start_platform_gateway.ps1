@@ -65,8 +65,17 @@ if ($StartLocal -and !(Listening $localPort)) {
 if (!(Listening $gatewayPort)) {
     Launch 'gateway' $python @('-m','uvicorn','gateway.service:app','--host','127.0.0.1','--port',$gatewayPort) $backend
 }
+if (!$Trial -and ($StartLocal -or $StartFrontend) -and !(Listening 18088)) {
+    $env:WRF_CACHE_DIR=Join-Path $workspace 'wind-risk-platform-flight-replay/data/wrf_platform_cache_10min'
+    $env:GFS_AUTO_DOWNLOAD='0'
+    $env:WRF_CACHE_SYNC_ON_STARTUP='0'
+    $env:WRF_CACHE_AUTO_SYNC_INDEX='0'
+    $env:FORECAST_CACHE_CLEANUP='0'
+    Launch 'frame-planner' $python @('-m','uvicorn','app.frame_planning:app','--host','127.0.0.1','--port','18088','--no-access-log') $backend
+}
 if ($StartFrontend -and !$Trial -and !(Listening 5174)) {
     $front=Join-Path (Split-Path $backend) 'frontend'
+    $env:FRAME_PLANNER_PORT='18088'
     $env:BACKEND_PORT=[string]$gatewayPort
     Launch 'frontend' (Get-Command node).Source @('scripts/serveRelease.mjs') $front
 }

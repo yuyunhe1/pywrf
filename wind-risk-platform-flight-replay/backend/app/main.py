@@ -21,6 +21,7 @@ from . import wind_frames
 from . import wind_warmup
 from . import forecast_retention
 from .weather_revision import forecast_revision, planning_revision_check
+from .frame_planning import FramePlan, router as frame_router
 from .planning_http import job_response
 from .route_context import geometry_route
 from . import gfs_provider
@@ -783,6 +784,7 @@ def plan_single_altitude_route(
     cost_config,
     planner_type: str,
     wind_shear_environment: WindShearEnvironment | None = None,
+    static_edge=None,
 ) -> dict:
     """Run the selected planner for one fixed altitude layer."""
 
@@ -794,6 +796,7 @@ def plan_single_altitude_route(
             thresholds,
             cost_config=cost_config,
             wind_shear_environment=wind_shear_environment,
+            static_edge=static_edge,
         )
         result["planner_type"] = planner_type
         return result
@@ -807,7 +810,11 @@ def plan_single_altitude_route(
             thresholds=thresholds,
             wind_shear_environment=wind_shear_environment,
         )
-        plan = planner.plan()
+        if static_edge is None:
+            plan = planner.plan()
+            path = planner.node_path()
+        else:
+            plan, path = planner.plan_static(static_edge)
         if not plan.points:
             if plan.wind_shear_blocked_count:
                 raise WindShearBlockedError(plan.wind_shear_blocked_count)
@@ -815,7 +822,7 @@ def plan_single_altitude_route(
         points = anchor_route_endpoints(list(plan.points), start, end)
         distance_km = sum(haversine_km(point_from, point_to) for point_from, point_to in zip(points, points[1:]))
         shear_analysis_points = anchor_route_endpoints(
-            [planner.cell_point(node) for node in planner.node_path()],
+            [planner.cell_point(node) for node in path],
             start,
             end,
         )
@@ -859,6 +866,10 @@ def compare_forward_reverse_routes(
 ) -> dict:
     """Plan start->end and end->start, then score both as start->end geometry."""
 
+    from .cost_evaluator import cost_config_from_thresholds
+    from .static_edges import static_edges
+    static_edge = static_edges(grid, cost_config_from_thresholds(thresholds, cost_config),
+                               wind_shear_environment)
     forward = plan_single_altitude_route(
         grid,
         start,
@@ -866,7 +877,7 @@ def compare_forward_reverse_routes(
         thresholds,
         cost_config,
         planner_type,
-        wind_shear_environment,
+        wind_shear_environment, static_edge,
     )
     forward["search_direction"] = "forward"
     if on_candidate is not None:
@@ -882,7 +893,7 @@ def compare_forward_reverse_routes(
             thresholds,
             cost_config,
             planner_type,
-            wind_shear_environment,
+            wind_shear_environment, static_edge,
         )
         backward_points = anchor_route_endpoints(list(reversed(backward["points"])), start, end)
         forward_score = _route_choice_score(forward["points"], grid, thresholds, sample_interval_km)
@@ -1296,9 +1307,9 @@ def compute_route_plan(request: RoutePlanRequest, publish=None, dataset=None):
                 planner_type,
                 cost_config,
             )
-        grid, route_grid_stride = thin_route_planning_grid(raw_grid)
+        grid, route_grid_stride = (raw_grid, 1) if isinstance(request, FramePlan) else thin_route_planning_grid(raw_grid)
         planner_shear_environment = raw_shear_environment
-        candidate_grids = load_candidate_route_grids(request, route_bbox) if _env_enabled("ROUTE_PLAN_MULTI_ALTITUDE", False) else []
+        candidate_grids = load_candidate_route_grids(request, route_bbox) if not isinstance(request, FramePlan) and _env_enabled("ROUTE_PLAN_MULTI_ALTITUDE", False) else []
         checkpoint()
 
         def publish_candidate(candidate, stride=route_grid_stride):
@@ -1383,6 +1394,8 @@ def compute_route_plan(request: RoutePlanRequest, publish=None, dataset=None):
             result["multi_altitude_error"] = multi_altitude_error
         result["points"] = enrich_route_points_with_altitude(result["points"], raw_grid)
     except WindShearBlockedError as exc:
+        if isinstance(request, FramePlan):
+            raise HTTPException(400, "未找到同时满足风速和水平风切变限制的航线") from exc
         # Preserve a visible reference route for analysis: retry with only the
         # horizontal-shear edge constraint disabled while retaining wind-speed and all
         # other existing route constraints.
@@ -1424,6 +1437,9 @@ def compute_route_plan(request: RoutePlanRequest, publish=None, dataset=None):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return finalize_route_plan(result, request, raw_grid, raw_shear_environment, wind_shear_fallback)
+
+
+app.include_router(frame_router)
 
 
 @app.post("/api/route/plan")

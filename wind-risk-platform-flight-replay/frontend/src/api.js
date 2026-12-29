@@ -328,3 +328,10 @@ export const renameExportedRouteName = async (fileName, routeName) => {
 }
 
 export const renameExportedRoute = renameExportedRouteFile
+export const planFrame = (selected, planner, start, end, thresholds, shear, signal) =>
+  api.post('/route/plan-frame', {
+    ...weatherTimeParams(selected), map_revision: selected.mapRevision,
+    source: selected.source, level: selected.level, start, end,
+    thresholds, wind_shear: shear, planner_type: planner.algorithm,
+    aircraft_model: planner.aircraftModel, planning_strategy: planner.strategy,
+  }, { signal, timeout: 65000 }).then(({ data }) => data)
